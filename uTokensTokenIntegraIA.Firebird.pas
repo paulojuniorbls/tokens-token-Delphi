@@ -22,6 +22,10 @@ uses
   FireDAC.Phys,
   FireDAC.Phys.FB,
   FireDAC.Phys.FBDef,
+  FireDAC.Phys.MySQL,
+  FireDAC.Phys.MySQLDef,
+  FireDAC.Phys.PG,
+  FireDAC.Phys.PGDef,
   FireDAC.Comp.DataSet,
   FireDAC.Comp.Client,
   uTokensTokenIntegraIA.LLM;
@@ -31,15 +35,32 @@ const
   TOKENSTOKEN_FB_DEFAULT_PORT               = 3050;
   TOKENSTOKEN_FB_DEFAULT_USER               = 'SYSDBA';
   TOKENSTOKEN_FB_DEFAULT_PASS               = 'masterkey';
-  TOKENSTOKEN_FB_DEFAULT_CHARSET             = 'WIN1252';
-  TOKENSTOKEN_FB_DEFAULT_MAX_QUERY_ROWS      = 100;
-  TOKENSTOKEN_FB_DEFAULT_MAX_FIELD_TEXT_LEN  = 1024;
+  TOKENSTOKEN_FB_DEFAULT_CHARSET            = 'WIN1252';
+  TOKENSTOKEN_MYSQL_DEFAULT_SERVER          = 'localhost';
+  TOKENSTOKEN_MYSQL_DEFAULT_PORT            = 3306;
+  TOKENSTOKEN_MYSQL_DEFAULT_USER            = 'root';
+  TOKENSTOKEN_MYSQL_DEFAULT_PASS            = '';
+  TOKENSTOKEN_MYSQL_DEFAULT_CHARSET         = 'utf8mb4';
+  TOKENSTOKEN_PG_DEFAULT_SERVER             = 'localhost';
+  TOKENSTOKEN_PG_DEFAULT_PORT               = 5432;
+  TOKENSTOKEN_PG_DEFAULT_USER               = 'postgres';
+  TOKENSTOKEN_PG_DEFAULT_PASS               = '';
+  TOKENSTOKEN_PG_DEFAULT_CHARSET            = 'UTF8';
+  TOKENSTOKEN_FB_DEFAULT_MAX_QUERY_ROWS     = 100;
+  TOKENSTOKEN_FB_DEFAULT_MAX_FIELD_TEXT_LEN = 1024;
   TOKENSTOKEN_FB_DEFAULT_MAX_TOOL_ITERATIONS = 30;
 
 type
   ETokensTokenFirebirdAIException = class(Exception);
 
+  TTokensTokenDbDriver = (
+    dbdFirebird,
+    dbdMySQL,
+    dbdPostgreSQL
+  );
+
   TTokensTokenFirebirdConfig = record
+    Driver: TTokensTokenDbDriver;
     Server: string;
     Port: Integer;
     Database: string;
@@ -48,7 +69,11 @@ type
     CharacterSet: string;
     VendorLib: string;
     class function CreateDefault(const ADatabasePath: string = ''): TTokensTokenFirebirdConfig; static;
+    class function CreateMySQLDefault(const ADatabase: string = ''): TTokensTokenFirebirdConfig; static;
+    class function CreatePostgreSQLDefault(const ADatabase: string = ''): TTokensTokenFirebirdConfig; static;
   end;
+
+  TTokensTokenDatabaseConfig = TTokensTokenFirebirdConfig;
 
   TTokensTokenKnowledgeArticle = record
     Code: string;
@@ -95,8 +120,9 @@ type
     const ATitle, ADetails: string);
 
   /// <summary>
-  ///   Agente de integração entre TTokensTokenLLMClient e banco de dados Firebird (2.5 a 5.0+) via FireDAC.
-  ///   Detecta dinamicamente a versão do servidor conectado e opera exclusivamente em transações READ-ONLY.
+  ///   Agente de integração entre TTokensTokenLLMClient e banco de dados Firebird (2.5 a 5.0+)
+  ///   ou MySQL / MariaDB via FireDAC (modo exclusivo: um banco ativo por vez).
+  ///   Detecta dinamicamente a versão do servidor conectado e opera exclusivamente em modo READ-ONLY.
   /// </summary>
   TTokensTokenFirebirdAIAgent = class
   private
@@ -113,8 +139,10 @@ type
     FEngineVersion: string;
     FEngineMajor: Integer;
     FEngineMinor: Integer;
+    FIsMariaDB: Boolean;
     FDefaultCharset: string;
     FResolvedVendorLib: string;
+    FLastConfiguredSignature: string;
     FInspectedTables: TStringList;
     FCachedSessionSchemas: TList<TTokensTokenCachedTableSchema>;
     FCachedArticleCodes: TStringList;
@@ -137,6 +165,12 @@ type
     procedure EnsureConnected;
     procedure ClearSchemaCacheLists;
     procedure LoadTableCacheIfNeeded;
+    procedure LoadFirebirdTableCache;
+    procedure LoadMySQLTableCache;
+    procedure LoadPostgreSQLTableCache;
+    function GetDriverBaseName: string;
+    function GetSelectToolName: string;
+    function SupportsWindowFunctionsAndCTEs: Boolean;
     function GetEngineLabel: string;
     function IsTableAllowed(const ATableName: string): Boolean;
     function IsKnownSchemaObject(const AName: string): Boolean;
@@ -147,6 +181,8 @@ type
     procedure SyncInspectedTablesFromSessionSchemas;
     procedure ClearSessionContextMemory;
     function BuildSystemPrompt: string;
+    function BuildMySQLSystemPrompt: string;
+    function BuildPostgreSQLSystemPrompt: string;
     procedure RegisterFirebirdTools;
 
     function ExecuteToolCall(const AToolCall: TTokensTokenLLMToolCall;
@@ -155,29 +191,48 @@ type
       const AOnStepLog: TTokensTokenFBAgentLogProc): string;
     function ToolBuscarTabelasOuColunas(const AArgsJSON: string;
       const AOnStepLog: TTokensTokenFBAgentLogProc): string;
+    function ToolBuscarTabelasOuColunasMySQL(const ATermo: string): string;
+    function ToolBuscarTabelasOuColunasPostgreSQL(const ATermo: string): string;
     function ToolObterEstruturaTabelas(const AArgsJSON: string;
       const AOnStepLog: TTokensTokenFBAgentLogProc): string;
+    function ToolObterEstruturaTabelasMySQL(ATableList: TStringList): string;
+    function ToolObterEstruturaTabelasPostgreSQL(ATableList: TStringList): string;
     function ToolExecutarSelect(const AArgsJSON: string;
       const AOnStepLog: TTokensTokenFBAgentLogProc): string;
 
+    class function BuildConfigSignature(const AConfig: TTokensTokenFirebirdConfig): string; static;
+    class procedure ParseDatabaseEndpoint(ADriver: TTokensTokenDbDriver;
+      const ARawDatabase, ADefaultServer: string; ADefaultPort: Integer;
+      out AServer: string; out APort: Integer; out ADatabase: string); static;
     class procedure BuildConnectionParams(const AConfig: TTokensTokenFirebirdConfig;
       AParams: TStrings; out AVendorLib: string); static;
     class function FormatFirebirdFieldType(ATypeCode, ASubType, ACharLen,
       APrecision, AScale: Integer): string; static;
     class procedure ValidateReadOnlySQL(const ASQL: string; AEngineMajor: Integer = 2;
-      const AEngineVersion: string = ''); static;
+      const AEngineVersion: string = ''; ADriver: TTokensTokenDbDriver = dbdFirebird;
+      AEngineMinor: Integer = 0; AIsMariaDB: Boolean = False); static;
     class procedure ValidateFirebirdSyntax(const ACleanSQL: string; AEngineMajor: Integer;
+      const AEngineVersion: string = ''); static;
+    class procedure ValidateMySQLSyntax(const ACleanSQL: string; AEngineMajor, AEngineMinor: Integer;
+      AIsMariaDB: Boolean; const AEngineVersion: string = ''); static;
+    class procedure ValidatePostgreSQLSyntax(const ACleanSQL: string; AEngineMajor: Integer;
       const AEngineVersion: string = ''); static;
     class function StripCommentsAndStrings(const ASQL: string;
       AKeepQuotedIdentifiers: Boolean = False): string; static;
     class function ContainsForbiddenKeyword(const ACleanSQL: string;
-      out AKeyword: string): Boolean; static;
+      out AKeyword: string; ADriver: TTokensTokenDbDriver = dbdFirebird): Boolean; static;
   public
     constructor Create(ALLMClient: TTokensTokenLLMClient; AOwnsLLMClient: Boolean = False);
     destructor Destroy; override;
 
+    class function DbDriverToCode(ADriver: TTokensTokenDbDriver): string; static;
+    class function DbDriverToDisplayName(ADriver: TTokensTokenDbDriver): string; static;
+    class function ParseDbDriver(const AValue: string;
+      ADefault: TTokensTokenDbDriver = dbdFirebird): TTokensTokenDbDriver; static;
     class procedure ParseEngineVersion(const AVersionStr: string; out AMajor, AMinor: Integer); static;
     class function ResolveBestVendorLib(const ACustomVendorLib: string = ''): string; static;
+    class function ResolveBestMySQLVendorLib(const ACustomVendorLib: string = ''): string; static;
+    class function ResolveBestPostgreSQLVendorLib(const ACustomVendorLib: string = ''): string; static;
     class function TryProbeServerVersion(const AConfig: TTokensTokenFirebirdConfig;
       out AEngineVersion, ADefaultCharset: string): Boolean; static;
 
@@ -205,9 +260,11 @@ type
       const AShouldCancel: TFunc<Boolean> = nil): TTokensTokenLLMResponse;
 
     property LLM: TTokensTokenLLMClient read FLLM;
+    property ActiveDriver: TTokensTokenDbDriver read FConfig.Driver;
     property EngineVersion: string read FEngineVersion;
     property EngineMajor: Integer read FEngineMajor;
     property EngineMinor: Integer read FEngineMinor;
+    property IsMariaDB: Boolean read FIsMariaDB;
     property DefaultCharset: string read FDefaultCharset;
     property ResolvedVendorLib: string read FResolvedVendorLib;
     property AllowedTables: TStringList read FAllowedTables;
@@ -218,6 +275,8 @@ type
     property ExtraBusinessRules: string read FExtraBusinessRules write FExtraBusinessRules;
     property OnDebugLog: TTokensTokenFBAgentDebugProc read FOnDebugLog write FOnDebugLog;
   end;
+
+  TTokensTokenDatabaseAIAgent = TTokensTokenFirebirdAIAgent;
 
 implementation
 
@@ -237,7 +296,9 @@ const
   TOOL_CONSULTAR_ARTIGO        = 'consultar_artigo_erp';
   TOOL_BUSCAR_SCHEMA           = 'buscar_tabelas_ou_colunas';
   TOOL_ESTRUTURA_TABS          = 'obter_estrutura_tabelas';
-  TOOL_EXECUTAR_SELECT         = 'executar_select_firebird';
+  TOOL_EXECUTAR_SELECT_FB      = 'executar_select_firebird';
+  TOOL_EXECUTAR_SELECT_MYSQL   = 'executar_select_mysql';
+  TOOL_EXECUTAR_SELECT_PG      = 'executar_select_postgresql';
   MAX_SESSION_CACHED_SCHEMAS   = 10;
   MAX_SESSION_ACTIVE_ARTICLES  = 3;
   MAX_SESSION_LAST_QUERIES     = 4;
@@ -245,6 +306,8 @@ const
 var
   GFBDriverLock: TCriticalSection = nil;
   GFBDriverLink: TFDPhysFBDriverLink = nil;
+  GMySQLDriverLink: TFDPhysMySQLDriverLink = nil;
+  GPGDriverLink: TFDPhysPgDriverLink = nil;
 
 procedure ConfigureSharedFBVendorLib(const AVendorLib: string);
 begin
@@ -263,17 +326,92 @@ begin
   end;
 end;
 
+procedure ConfigureSharedMySQLVendorLib(const AVendorLib: string);
+begin
+  if GFBDriverLock = nil then
+    Exit;
+
+  GFBDriverLock.Enter;
+  try
+    if GMySQLDriverLink = nil then
+      GMySQLDriverLink := TFDPhysMySQLDriverLink.Create(nil);
+
+    if (AVendorLib.Trim <> '') and (not SameText(GMySQLDriverLink.VendorLib, AVendorLib.Trim)) then
+      GMySQLDriverLink.VendorLib := AVendorLib.Trim;
+  finally
+    GFBDriverLock.Leave;
+  end;
+end;
+
+procedure ConfigureSharedPGVendorLib(const AVendorLib: string);
+var
+  LCleanLib, LLibDir, LCurPath: string;
+begin
+  if GFBDriverLock = nil then
+    Exit;
+
+  LCleanLib := AVendorLib.Trim;
+  GFBDriverLock.Enter;
+  try
+    if GPGDriverLink = nil then
+      GPGDriverLink := TFDPhysPgDriverLink.Create(nil);
+
+    if LCleanLib <> '' then
+    begin
+      LLibDir := ExcludeTrailingPathDelimiter(ExtractFilePath(LCleanLib));
+      if (LLibDir <> '') and TDirectory.Exists(LLibDir) then
+      begin
+        LCurPath := GetEnvironmentVariable('PATH');
+        if Pos(';' + LowerCase(LLibDir) + ';', ';' + LowerCase(LCurPath) + ';') = 0 then
+          SetEnvironmentVariable('PATH', PChar(LLibDir + ';' + LCurPath));
+      end;
+
+      if not SameText(GPGDriverLink.VendorLib, LCleanLib) then
+        GPGDriverLink.VendorLib := LCleanLib;
+    end;
+  finally
+    GFBDriverLock.Leave;
+  end;
+end;
+
 { TTokensTokenFirebirdConfig }
 
 class function TTokensTokenFirebirdConfig.CreateDefault(
   const ADatabasePath: string): TTokensTokenFirebirdConfig;
 begin
+  Result.Driver := dbdFirebird;
   Result.Server := TOKENSTOKEN_FB_DEFAULT_SERVER;
   Result.Port := TOKENSTOKEN_FB_DEFAULT_PORT;
   Result.Database := ADatabasePath;
   Result.UserName := TOKENSTOKEN_FB_DEFAULT_USER;
   Result.Password := TOKENSTOKEN_FB_DEFAULT_PASS;
   Result.CharacterSet := TOKENSTOKEN_FB_DEFAULT_CHARSET;
+  Result.VendorLib := '';
+end;
+
+class function TTokensTokenFirebirdConfig.CreateMySQLDefault(
+  const ADatabase: string): TTokensTokenFirebirdConfig;
+begin
+  Result.Driver := dbdMySQL;
+  Result.Server := TOKENSTOKEN_MYSQL_DEFAULT_SERVER;
+  Result.Port := TOKENSTOKEN_MYSQL_DEFAULT_PORT;
+  Result.Database := ADatabase;
+  Result.UserName := TOKENSTOKEN_MYSQL_DEFAULT_USER;
+  Result.Password := TOKENSTOKEN_MYSQL_DEFAULT_PASS;
+  Result.CharacterSet := TOKENSTOKEN_MYSQL_DEFAULT_CHARSET;
+  Result.VendorLib := '';
+end;
+
+class function TTokensTokenFirebirdConfig.CreatePostgreSQLDefault(
+  const ADatabase: string): TTokensTokenFirebirdConfig;
+begin
+  Result.Driver := dbdPostgreSQL;
+  Result.Server := TOKENSTOKEN_PG_DEFAULT_SERVER;
+  Result.Port := TOKENSTOKEN_PG_DEFAULT_PORT;
+  Result.Database := ADatabase;
+  Result.UserName := TOKENSTOKEN_PG_DEFAULT_USER;
+  Result.Password := TOKENSTOKEN_PG_DEFAULT_PASS;
+  Result.CharacterSet := TOKENSTOKEN_PG_DEFAULT_CHARSET;
   Result.VendorLib := '';
 end;
 
@@ -305,8 +443,10 @@ begin
   FEngineVersion := '';
   FEngineMajor := 0;
   FEngineMinor := 0;
+  FIsMariaDB := False;
   FDefaultCharset := '';
   FResolvedVendorLib := '';
+  FLastConfiguredSignature := '';
 
   FInspectedTables := TStringList.Create;
   FInspectedTables.CaseSensitive := False;
@@ -407,12 +547,134 @@ begin
   end;
 end;
 
-function TTokensTokenFirebirdAIAgent.GetEngineLabel: string;
+class function TTokensTokenFirebirdAIAgent.DbDriverToCode(ADriver: TTokensTokenDbDriver): string;
 begin
-  if FEngineVersion.Trim <> '' then
-    Result := 'Firebird ' + FEngineVersion.Trim
+  case ADriver of
+    dbdMySQL:      Result := 'MYSQL';
+    dbdPostgreSQL: Result := 'POSTGRESQL';
+  else
+    Result := 'FIREBIRD';
+  end;
+end;
+
+class function TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(ADriver: TTokensTokenDbDriver): string;
+begin
+  case ADriver of
+    dbdMySQL:      Result := 'MySQL';
+    dbdPostgreSQL: Result := 'PostgreSQL';
   else
     Result := 'Firebird';
+  end;
+end;
+
+class function TTokensTokenFirebirdAIAgent.ParseDbDriver(const AValue: string;
+  ADefault: TTokensTokenDbDriver): TTokensTokenDbDriver;
+var
+  LClean: string;
+begin
+  LClean := AValue.Trim.ToLower;
+  if (LClean = 'postgresql') or (LClean = 'postgreesql') or (LClean = 'postgres') or
+     (LClean = 'postgree') or (LClean = 'pgsql') or (LClean = 'pg') then
+    Result := dbdPostgreSQL
+  else if (LClean = 'mysql') or (LClean = 'mariadb') or (LClean = 'my') then
+    Result := dbdMySQL
+  else if (LClean = 'firebird') or (LClean = 'fb') or (LClean = 'fdb') then
+    Result := dbdFirebird
+  else
+    Result := ADefault;
+end;
+
+class function TTokensTokenFirebirdAIAgent.BuildConfigSignature(
+  const AConfig: TTokensTokenFirebirdConfig): string;
+var
+  LServer, LDatabase: string;
+  LPort: Integer;
+begin
+  ParseDatabaseEndpoint(AConfig.Driver, AConfig.Database, AConfig.Server, AConfig.Port,
+    LServer, LPort, LDatabase);
+  Result := DbDriverToCode(AConfig.Driver) + '|' +
+            LServer.Trim.ToLower + '|' +
+            IntToStr(LPort) + '|' +
+            LDatabase.Trim.ToLower + '|' +
+            AConfig.UserName.Trim.ToLower + '|' +
+            AConfig.Password + '|' +
+            AConfig.CharacterSet.Trim.ToLower + '|' +
+            AConfig.VendorLib.Trim.ToLower;
+end;
+
+function TTokensTokenFirebirdAIAgent.GetDriverBaseName: string;
+begin
+  case FConfig.Driver of
+    dbdMySQL:
+      if FIsMariaDB then
+        Result := 'MariaDB'
+      else
+        Result := 'MySQL';
+    dbdPostgreSQL:
+      Result := 'PostgreSQL';
+  else
+    Result := 'Firebird';
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.GetSelectToolName: string;
+begin
+  case FConfig.Driver of
+    dbdMySQL:      Result := TOOL_EXECUTAR_SELECT_MYSQL;
+    dbdPostgreSQL: Result := TOOL_EXECUTAR_SELECT_PG;
+  else
+    Result := TOOL_EXECUTAR_SELECT_FB;
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.SupportsWindowFunctionsAndCTEs: Boolean;
+begin
+  case FConfig.Driver of
+    dbdMySQL:
+      if FIsMariaDB then
+        Result := (FEngineMajor > 10) or ((FEngineMajor = 10) and (FEngineMinor >= 2))
+      else
+        Result := (FEngineMajor >= 8);
+    dbdPostgreSQL:
+      Result := True; // PostgreSQL suporta CTEs e Window Functions desde 8.4+
+  else
+    Result := (FEngineMajor >= 3);
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.GetEngineLabel: string;
+var
+  LCleanVer: string;
+begin
+  LCleanVer := FEngineVersion.Trim;
+  case FConfig.Driver of
+    dbdMySQL:
+      begin
+        if LCleanVer <> '' then
+        begin
+          if ContainsText(LCleanVer, 'MariaDB') then
+            Result := 'MySQL / MariaDB (' + LCleanVer + ')'
+          else
+            Result := 'MySQL ' + LCleanVer;
+        end
+        else
+          Result := 'MySQL';
+      end;
+    dbdPostgreSQL:
+      begin
+        if LCleanVer <> '' then
+          Result := 'PostgreSQL ' + LCleanVer
+        else
+          Result := 'PostgreSQL';
+      end;
+  else
+    begin
+      if LCleanVer <> '' then
+        Result := 'Firebird ' + LCleanVer
+      else
+        Result := 'Firebird';
+    end;
+  end;
 end;
 
 class function TTokensTokenFirebirdAIAgent.ResolveBestVendorLib(
@@ -555,52 +817,372 @@ begin
   Result := '';
 end;
 
+class function TTokensTokenFirebirdAIAgent.ResolveBestMySQLVendorLib(
+  const ACustomVendorLib: string): string;
+var
+  LAppDir, LPath: string;
+  LCandidates: TList<string>;
+
+  procedure ScanMySQLDirs(const ARootDir, ASubPattern: string);
+  var
+    LDirs: TArray<string>;
+    LDir: string;
+  begin
+    if not TDirectory.Exists(ARootDir) then
+      Exit;
+    try
+      LDirs := TDirectory.GetDirectories(ARootDir, ASubPattern);
+      for LDir in LDirs do
+      begin
+        LCandidates.Add(IncludeTrailingPathDelimiter(LDir) + 'lib\libmysql.dll');
+        LCandidates.Add(IncludeTrailingPathDelimiter(LDir) + 'bin\libmysql.dll');
+        LCandidates.Add(IncludeTrailingPathDelimiter(LDir) + 'lib\libmariadb.dll');
+        LCandidates.Add(IncludeTrailingPathDelimiter(LDir) + 'bin\libmariadb.dll');
+        LCandidates.Add(IncludeTrailingPathDelimiter(LDir) + 'libmysql.dll');
+        LCandidates.Add(IncludeTrailingPathDelimiter(LDir) + 'libmariadb.dll');
+      end;
+    except
+    end;
+  end;
+
+begin
+  if ACustomVendorLib.Trim <> '' then
+    Exit(ACustomVendorLib.Trim);
+
+  LAppDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
+  if TFile.Exists(LAppDir + 'libmysql.dll') then
+    Exit(LAppDir + 'libmysql.dll');
+  if TFile.Exists(LAppDir + 'libmariadb.dll') then
+    Exit(LAppDir + 'libmariadb.dll');
+
+  LCandidates := TList<string>.Create;
+  try
+    {$IFDEF WIN64}
+    ScanMySQLDirs('C:\Program Files\MySQL', 'MySQL*');
+    ScanMySQLDirs('C:\Program Files\MariaDB*', '*');
+    ScanMySQLDirs('C:\Program Files', 'MariaDB*');
+    LCandidates.Add('C:\xampp\mysql\lib\libmariadb.dll');
+    LCandidates.Add('C:\xampp\mysql\bin\libmariadb.dll');
+    LCandidates.Add('C:\xampp\mysql\lib\libmysql.dll');
+    LCandidates.Add('C:\Windows\System32\libmysql.dll');
+    LCandidates.Add('C:\Windows\System32\libmariadb.dll');
+    {$ELSE}
+    ScanMySQLDirs('C:\Program Files (x86)\MySQL', 'MySQL*');
+    ScanMySQLDirs('C:\Program Files (x86)', 'MariaDB*');
+    LCandidates.Add('C:\Windows\SysWOW64\libmysql.dll');
+    LCandidates.Add('C:\Windows\SysWOW64\libmariadb.dll');
+    {$ENDIF}
+
+    for LPath in LCandidates do
+    begin
+      if TFile.Exists(LPath) then
+        Exit(LPath);
+    end;
+  finally
+    LCandidates.Free;
+  end;
+
+  Result := '';
+end;
+
+class function TTokensTokenFirebirdAIAgent.ResolveBestPostgreSQLVendorLib(
+  const ACustomVendorLib: string): string;
+var
+  LAppDir, LLocalLib, LPath: string;
+  LVersionedItems: TStringList;
+  LFallbacks: TArray<string>;
+  I, LSepPos, LLocalMajor: Integer;
+
+  function GetDllMajorVersion(const AFileName: string): Integer;
+  var
+    LInfoSize, LHandle: DWORD;
+    LBuffer: TBytes;
+    LFixedInfo: PVSFixedFileInfo;
+    LLen: UINT;
+  begin
+    Result := 0;
+    if not TFile.Exists(AFileName) then
+      Exit;
+    LHandle := 0;
+    LInfoSize := GetFileVersionInfoSize(PChar(AFileName), LHandle);
+    if LInfoSize = 0 then
+      Exit;
+    SetLength(LBuffer, LInfoSize);
+    if GetFileVersionInfo(PChar(AFileName), LHandle, LInfoSize, @LBuffer[0]) and
+       VerQueryValue(@LBuffer[0], '\', Pointer(LFixedInfo), LLen) and
+       (LFixedInfo <> nil) then
+      Result := HiWord(LFixedInfo.dwFileVersionMS);
+  end;
+
+  procedure ScanPostgreSQLRoot(const ARootDir, APriorityTag: string);
+  var
+    LSubDirs: TArray<string>;
+    LDir, LBaseName, LDirectBin: string;
+    LVerNum: Integer;
+  begin
+    if not TDirectory.Exists(ARootDir) then
+      Exit;
+    try
+      LDirectBin := IncludeTrailingPathDelimiter(ARootDir) + 'bin\libpq.dll';
+      if TFile.Exists(LDirectBin) then
+        LVersionedItems.Add(Format('%.4d|%s|%s|%s',
+          [Max(1, GetDllMajorVersion(LDirectBin)), 'ROOTBIN', APriorityTag + '0', LDirectBin]));
+
+      LSubDirs := TDirectory.GetDirectories(ARootDir);
+      for LDir in LSubDirs do
+      begin
+        LBaseName := ExtractFileName(ExcludeTrailingPathDelimiter(LDir));
+        LVerNum := StrToIntDef(LBaseName, 0);
+        if LVerNum >= 100 then
+          LVerNum := LVerNum div 100; // ex.: psqlODBC\1600 -> major 16
+        LVersionedItems.Add(Format('%.4d|%s|%s|%slibpq.dll',
+          [LVerNum, UpperCase(LBaseName), APriorityTag + '1',
+           IncludeTrailingPathDelimiter(LDir) + 'bin\']));
+        LVersionedItems.Add(Format('%.4d|%s|%s|%slibpq.dll',
+          [LVerNum, UpperCase(LBaseName), APriorityTag + '2',
+           IncludeTrailingPathDelimiter(LDir) + 'lib\']));
+      end;
+    except
+    end;
+  end;
+
+begin
+  if ACustomVendorLib.Trim <> '' then
+    Exit(ACustomVendorLib.Trim);
+
+  LAppDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
+  LLocalLib := LAppDir + 'libpq.dll';
+  LLocalMajor := GetDllMajorVersion(LLocalLib);
+  // Se libpq.dll local já é v10+ (suporta SCRAM-SHA-256) ou não informa versão PE, usa direto
+  if TFile.Exists(LLocalLib) and ((LLocalMajor = 0) or (LLocalMajor >= 10)) then
+    Exit(LLocalLib);
+
+  LVersionedItems := TStringList.Create;
+  try
+    {$IFDEF WIN64}
+    ScanPostgreSQLRoot('C:\Program Files\PostgreSQL', 'A');
+    ScanPostgreSQLRoot('C:\Program Files\psqlODBC', 'B');
+    ScanPostgreSQLRoot('C:\Program Files\pgAdmin 4\runtime', 'C');
+    {$ELSE}
+    ScanPostgreSQLRoot('C:\Program Files (x86)\PostgreSQL', 'A');
+    ScanPostgreSQLRoot('C:\Program Files (x86)\psqlODBC', 'B');
+    ScanPostgreSQLRoot('C:\Program Files (x86)\pgAdmin 4\runtime', 'C');
+    {$ENDIF}
+
+    LVersionedItems.Sort;
+    for I := LVersionedItems.Count - 1 downto 0 do
+    begin
+      LSepPos := LastDelimiter('|', LVersionedItems[I]);
+      if LSepPos > 0 then
+      begin
+        LPath := Copy(LVersionedItems[I], LSepPos + 1, MaxInt);
+        if TFile.Exists(LPath) then
+        begin
+          if TFile.Exists(LLocalLib) then
+          begin
+            // Só pretere o libpq.dll local antigo (< 10) se encontrar um >= 10 instalado
+            if GetDllMajorVersion(LPath) >= 10 then
+              Exit(LPath);
+          end
+          else
+            Exit(LPath);
+        end;
+      end;
+    end;
+  finally
+    LVersionedItems.Free;
+  end;
+
+  if TFile.Exists(LLocalLib) then
+    Exit(LLocalLib);
+
+  {$IFDEF WIN64}
+  LFallbacks := TArray<string>.Create(
+    'C:\Windows\System32\libpq.dll'
+  );
+  {$ELSE}
+  LFallbacks := TArray<string>.Create(
+    'C:\Windows\SysWOW64\libpq.dll'
+  );
+  {$ENDIF}
+
+  for LPath in LFallbacks do
+    if TFile.Exists(LPath) then
+      Exit(LPath);
+
+  Result := '';
+end;
+
+class procedure TTokensTokenFirebirdAIAgent.ParseDatabaseEndpoint(
+  ADriver: TTokensTokenDbDriver; const ARawDatabase, ADefaultServer: string;
+  ADefaultPort: Integer; out AServer: string; out APort: Integer; out ADatabase: string);
+var
+  LDbRaw, LLowerRaw, LHostPart, LRest, LPortStr: string;
+  LColonPos, LSlashPos: Integer;
+begin
+  LDbRaw := ARawDatabase.Trim;
+  AServer := ADefaultServer.Trim;
+  APort := ADefaultPort;
+
+  if ADriver in [dbdMySQL, dbdPostgreSQL] then
+  begin
+    if ADriver = dbdPostgreSQL then
+    begin
+      if AServer = '' then
+        AServer := TOKENSTOKEN_PG_DEFAULT_SERVER;
+      if APort <= 0 then
+        APort := TOKENSTOKEN_PG_DEFAULT_PORT;
+    end
+    else
+    begin
+      if AServer = '' then
+        AServer := TOKENSTOKEN_MYSQL_DEFAULT_SERVER;
+      if APort <= 0 then
+        APort := TOKENSTOKEN_MYSQL_DEFAULT_PORT;
+    end;
+
+    // Remove prefixos opcionais mysql://, postgres://, postgresql://
+    LLowerRaw := LDbRaw.ToLower;
+    if LLowerRaw.StartsWith('postgresql://') then
+      LDbRaw := LDbRaw.Substring(13).Trim
+    else if LLowerRaw.StartsWith('postgres://') then
+      LDbRaw := LDbRaw.Substring(11).Trim
+    else if LLowerRaw.StartsWith('mysql://') then
+      LDbRaw := LDbRaw.Substring(8).Trim;
+
+    ADatabase := LDbRaw;
+    if LDbRaw = '' then
+      Exit;
+
+    // Formatos aceitos no campo Banco para MySQL e PostgreSQL:
+    // 1) "nome_banco" (usa Server=localhost, Port=3306 ou 5432)
+    // 2) "localhost:nome_banco"
+    // 3) "192.168.0.10/5432:nome_banco"
+    // 4) "192.168.0.10:5432/nome_banco" ou "192.168.0.10:5432:nome_banco"
+    // 5) "192.168.0.10/nome_banco"
+    LColonPos := Pos(':', LDbRaw);
+    LSlashPos := Pos('/', LDbRaw);
+
+    if (LColonPos > 0) and ((LSlashPos = 0) or (LColonPos < LSlashPos)) then
+    begin
+      AServer := Copy(LDbRaw, 1, LColonPos - 1).Trim;
+      LRest := Copy(LDbRaw, LColonPos + 1, MaxInt).Trim;
+
+      // Verifica se LRest começa com "3306/nome_banco" ou "3306:nome_banco"
+      LSlashPos := Pos('/', LRest);
+      LColonPos := Pos(':', LRest);
+      if (LSlashPos > 1) and (StrToIntDef(Copy(LRest, 1, LSlashPos - 1).Trim, -1) > 0) then
+      begin
+        APort := StrToIntDef(Copy(LRest, 1, LSlashPos - 1).Trim, APort);
+        ADatabase := Copy(LRest, LSlashPos + 1, MaxInt).Trim;
+      end
+      else if (LColonPos > 1) and (StrToIntDef(Copy(LRest, 1, LColonPos - 1).Trim, -1) > 0) then
+      begin
+        APort := StrToIntDef(Copy(LRest, 1, LColonPos - 1).Trim, APort);
+        ADatabase := Copy(LRest, LColonPos + 1, MaxInt).Trim;
+      end
+      else
+        ADatabase := LRest;
+    end
+    else if (LSlashPos > 0) and (LColonPos > LSlashPos) then
+    begin
+      // Formato "host/3306:nome_banco"
+      LHostPart := Copy(LDbRaw, 1, LColonPos - 1).Trim;
+      ADatabase := Copy(LDbRaw, LColonPos + 1, MaxInt).Trim;
+      LSlashPos := Pos('/', LHostPart);
+      AServer := Copy(LHostPart, 1, LSlashPos - 1).Trim;
+      LPortStr := Copy(LHostPart, LSlashPos + 1, MaxInt).Trim;
+      APort := StrToIntDef(LPortStr, APort);
+    end
+    else if LSlashPos > 0 then
+    begin
+      // Formato "host/nome_banco"
+      AServer := Copy(LDbRaw, 1, LSlashPos - 1).Trim;
+      ADatabase := Copy(LDbRaw, LSlashPos + 1, MaxInt).Trim;
+    end;
+  end
+  else
+  begin
+    if AServer = '' then
+      AServer := TOKENSTOKEN_FB_DEFAULT_SERVER;
+    if APort <= 0 then
+      APort := TOKENSTOKEN_FB_DEFAULT_PORT;
+    ADatabase := LDbRaw;
+
+    // Suporta tanto "F:\Pasta\TokensToken.FDB" quanto "localhost:F:\Pasta\TokensToken.FDB" ou "192.168.0.1/3050:D:\TokensToken.FDB"
+    LColonPos := Pos(':', LDbRaw);
+    if LColonPos > 2 then
+    begin
+      LHostPart := Copy(LDbRaw, 1, LColonPos - 1);
+      ADatabase := Copy(LDbRaw, LColonPos + 1, MaxInt);
+      LSlashPos := Pos('/', LHostPart);
+      if LSlashPos > 0 then
+      begin
+        AServer := Copy(LHostPart, 1, LSlashPos - 1);
+        APort := StrToIntDef(Copy(LHostPart, LSlashPos + 1, MaxInt), APort);
+      end
+      else
+        AServer := LHostPart;
+    end;
+  end;
+end;
+
 class procedure TTokensTokenFirebirdAIAgent.BuildConnectionParams(
   const AConfig: TTokensTokenFirebirdConfig; AParams: TStrings; out AVendorLib: string);
 var
-  LDbRaw, LServer, LDatabase, LHostPart: string;
-  LColonPos, LSlashPos, LPort: Integer;
+  LServer, LDatabase: string;
+  LPort: Integer;
 begin
-  AVendorLib := ResolveBestVendorLib(AConfig.VendorLib);
-
-  LDbRaw := AConfig.Database.Trim;
-  LServer := AConfig.Server.Trim;
-  LPort := AConfig.Port;
-  if LPort <= 0 then
-    LPort := TOKENSTOKEN_FB_DEFAULT_PORT;
-  LDatabase := LDbRaw;
-
-  // Suporta tanto "F:\Pasta\TokensToken.FDB" quanto "localhost:F:\Pasta\TokensToken.FDB" ou "192.168.0.1/3050:D:\TokensToken.FDB"
-  LColonPos := Pos(':', LDbRaw);
-  if LColonPos > 2 then
-  begin
-    LHostPart := Copy(LDbRaw, 1, LColonPos - 1);
-    LDatabase := Copy(LDbRaw, LColonPos + 1, MaxInt);
-    LSlashPos := Pos('/', LHostPart);
-    if LSlashPos > 0 then
-    begin
-      LServer := Copy(LHostPart, 1, LSlashPos - 1);
-      LPort := StrToIntDef(Copy(LHostPart, LSlashPos + 1, MaxInt), LPort);
-    end
-    else
-      LServer := LHostPart;
-  end;
+  ParseDatabaseEndpoint(AConfig.Driver, AConfig.Database, AConfig.Server, AConfig.Port,
+    LServer, LPort, LDatabase);
 
   AParams.Clear;
-  AParams.Values['DriverID'] := 'FB';
-  if LServer <> '' then
+  if AConfig.Driver = dbdPostgreSQL then
   begin
-    AParams.Values['Protocol'] := 'TCPIP';
+    AVendorLib := ResolveBestPostgreSQLVendorLib(AConfig.VendorLib);
+    AParams.Values['DriverID'] := 'PG';
     AParams.Values['Server'] := LServer;
     AParams.Values['Port'] := IntToStr(LPort);
-  end;
-  AParams.Values['Database'] := LDatabase;
-  AParams.Values['User_Name'] := AConfig.UserName.Trim;
-  AParams.Values['Password'] := AConfig.Password;
-  if AConfig.CharacterSet.Trim <> '' then
-    AParams.Values['CharacterSet'] := AConfig.CharacterSet.Trim
+    AParams.Values['Database'] := LDatabase;
+    AParams.Values['User_Name'] := AConfig.UserName.Trim;
+    AParams.Values['Password'] := AConfig.Password;
+    if AConfig.CharacterSet.Trim <> '' then
+      AParams.Values['CharacterSet'] := AConfig.CharacterSet.Trim
+    else
+      AParams.Values['CharacterSet'] := TOKENSTOKEN_PG_DEFAULT_CHARSET;
+  end
+  else if AConfig.Driver = dbdMySQL then
+  begin
+    AVendorLib := ResolveBestMySQLVendorLib(AConfig.VendorLib);
+    AParams.Values['DriverID'] := 'MySQL';
+    AParams.Values['Server'] := LServer;
+    AParams.Values['Port'] := IntToStr(LPort);
+    AParams.Values['Database'] := LDatabase;
+    AParams.Values['User_Name'] := AConfig.UserName.Trim;
+    AParams.Values['Password'] := AConfig.Password;
+    if AConfig.CharacterSet.Trim <> '' then
+      AParams.Values['CharacterSet'] := AConfig.CharacterSet.Trim
+    else
+      AParams.Values['CharacterSet'] := TOKENSTOKEN_MYSQL_DEFAULT_CHARSET;
+  end
   else
-    AParams.Values['CharacterSet'] := TOKENSTOKEN_FB_DEFAULT_CHARSET;
+  begin
+    AVendorLib := ResolveBestVendorLib(AConfig.VendorLib);
+    AParams.Values['DriverID'] := 'FB';
+    if LServer <> '' then
+    begin
+      AParams.Values['Protocol'] := 'TCPIP';
+      AParams.Values['Server'] := LServer;
+      AParams.Values['Port'] := IntToStr(LPort);
+    end;
+    AParams.Values['Database'] := LDatabase;
+    AParams.Values['User_Name'] := AConfig.UserName.Trim;
+    AParams.Values['Password'] := AConfig.Password;
+    if AConfig.CharacterSet.Trim <> '' then
+      AParams.Values['CharacterSet'] := AConfig.CharacterSet.Trim
+    else
+      AParams.Values['CharacterSet'] := TOKENSTOKEN_FB_DEFAULT_CHARSET;
+  end;
 end;
 
 class function TTokensTokenFirebirdAIAgent.TryProbeServerVersion(
@@ -623,8 +1205,21 @@ begin
   try
     try
       BuildConnectionParams(AConfig, LConn.Params, LVendor);
-      ConfigureSharedFBVendorLib(LVendor);
-      LConn.DriverName := 'FB';
+      if AConfig.Driver = dbdPostgreSQL then
+      begin
+        ConfigureSharedPGVendorLib(LVendor);
+        LConn.DriverName := 'PG';
+      end
+      else if AConfig.Driver = dbdMySQL then
+      begin
+        ConfigureSharedMySQLVendorLib(LVendor);
+        LConn.DriverName := 'MySQL';
+      end
+      else
+      begin
+        ConfigureSharedFBVendorLib(LVendor);
+        LConn.DriverName := 'FB';
+      end;
       LConn.LoginPrompt := False;
       LConn.ResourceOptions.SilentMode := True;
       LConn.TxOptions.ReadOnly := True;
@@ -639,10 +1234,20 @@ begin
 
       LConn.Connected := True;
       LQry.Connection := LConn;
-      LQry.SQL.Text :=
-        'SELECT TRIM(COALESCE(RDB$GET_CONTEXT(''SYSTEM'', ''ENGINE_VERSION''), '''')) AS VERSAO, ' +
-        '       TRIM(COALESCE(RDB$CHARACTER_SET_NAME, '''')) AS CHARSET_PADRAO ' +
-        'FROM RDB$DATABASE';
+      if AConfig.Driver = dbdPostgreSQL then
+        LQry.SQL.Text :=
+          'SELECT COALESCE(current_setting(''server_version''), '''') AS VERSAO, ' +
+          '       COALESCE(pg_encoding_to_char(encoding), '''') AS CHARSET_PADRAO ' +
+          'FROM pg_database WHERE datname = current_database()'
+      else if AConfig.Driver = dbdMySQL then
+        LQry.SQL.Text :=
+          'SELECT COALESCE(VERSION(), '''') AS VERSAO, ' +
+          '       COALESCE(@@character_set_database, '''') AS CHARSET_PADRAO'
+      else
+        LQry.SQL.Text :=
+          'SELECT TRIM(COALESCE(RDB$GET_CONTEXT(''SYSTEM'', ''ENGINE_VERSION''), '''')) AS VERSAO, ' +
+          '       TRIM(COALESCE(RDB$CHARACTER_SET_NAME, '''')) AS CHARSET_PADRAO ' +
+          'FROM RDB$DATABASE';
       LQry.Open;
       if not LQry.Eof then
       begin
@@ -672,19 +1277,31 @@ begin
   FEngineVersion := '';
   FEngineMajor := 0;
   FEngineMinor := 0;
+  FIsMariaDB := False;
   FDefaultCharset := '';
 end;
 
 procedure TTokensTokenFirebirdAIAgent.ConfigureDatabase(const AConfig: TTokensTokenFirebirdConfig);
+var
+  LNewSig: string;
+  LChanged: Boolean;
 begin
+  LNewSig := BuildConfigSignature(AConfig);
+  LChanged := (FLastConfiguredSignature <> '') and (FLastConfiguredSignature <> LNewSig);
   Disconnect;
   FConfig := AConfig;
+  FLastConfiguredSignature := LNewSig;
   ClearSchemaCacheLists;
   ClearSessionContextMemory;
+  if LChanged then
+    FLLM.ClearHistory;
   ApplyConnectionConfig;
+  RegisterFirebirdTools;
 end;
 
 procedure TTokensTokenFirebirdAIAgent.ConfigureFromConnection(ASourceConnection: TFDConnection);
+var
+  LDrvId: string;
 begin
   if ASourceConnection = nil then
     raise ETokensTokenFirebirdAIException.Create('ASourceConnection não pode ser nil.');
@@ -692,11 +1309,21 @@ begin
   Disconnect;
   ClearSchemaCacheLists;
   ClearSessionContextMemory;
+  FLLM.ClearHistory;
   FConnection.Params.Assign(ASourceConnection.Params);
+  LDrvId := FConnection.Params.Values['DriverID'].Trim.ToLower;
+  if LDrvId = 'pg' then
+    FConfig.Driver := dbdPostgreSQL
+  else if LDrvId = 'mysql' then
+    FConfig.Driver := dbdMySQL
+  else
+    FConfig.Driver := dbdFirebird;
+  FLastConfiguredSignature := LDrvId + '|' + FConnection.Params.Text;
   FConnection.LoginPrompt := False;
   FConnection.ResourceOptions.SilentMode := True;
   FConnection.TxOptions.ReadOnly := True;
   FReadOnlyTx.Options.ReadOnly := True;
+  RegisterFirebirdTools;
 end;
 
 procedure TTokensTokenFirebirdAIAgent.ApplyConnectionConfig;
@@ -704,9 +1331,22 @@ var
   LVendor: string;
 begin
   BuildConnectionParams(FConfig, FConnection.Params, LVendor);
-  FConnection.DriverName := 'FB';
   FResolvedVendorLib := LVendor;
-  ConfigureSharedFBVendorLib(LVendor);
+  if FConfig.Driver = dbdPostgreSQL then
+  begin
+    FConnection.DriverName := 'PG';
+    ConfigureSharedPGVendorLib(LVendor);
+  end
+  else if FConfig.Driver = dbdMySQL then
+  begin
+    FConnection.DriverName := 'MySQL';
+    ConfigureSharedMySQLVendorLib(LVendor);
+  end
+  else
+  begin
+    FConnection.DriverName := 'FB';
+    ConfigureSharedFBVendorLib(LVendor);
+  end;
 end;
 
 procedure TTokensTokenFirebirdAIAgent.Disconnect;
@@ -724,14 +1364,93 @@ begin
     if FConnection.Params.Values['Database'].Trim = '' then
       ApplyConnectionConfig;
     if FConnection.Params.Values['Database'].Trim = '' then
-      raise ETokensTokenFirebirdAIException.Create('Caminho do banco Firebird (.FDB) não informado.');
+    begin
+      if FConfig.Driver = dbdPostgreSQL then
+        raise ETokensTokenFirebirdAIException.Create(
+          'Nome/endereço do banco PostgreSQL não informado (ex.: localhost:5432/meu_banco).')
+      else if FConfig.Driver = dbdMySQL then
+        raise ETokensTokenFirebirdAIException.Create(
+          'Nome/endereço do banco MySQL não informado (ex.: localhost:3306/meu_banco).')
+      else
+        raise ETokensTokenFirebirdAIException.Create(
+          'Caminho do banco Firebird (.FDB) não informado.');
+    end;
     try
       FConnection.Connected := True;
+      if FConfig.Driver = dbdPostgreSQL then
+      begin
+        try
+          FConnection.ExecSQL('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY');
+        except
+          // Compatibilidade caso pooler externo bloqueie SET SESSION CHARACTERISTICS
+        end;
+      end
+      else if FConfig.Driver = dbdMySQL then
+      begin
+        try
+          FConnection.ExecSQL('SET SESSION TRANSACTION READ ONLY');
+        except
+          // Compatibilidade caso versão antiga do MySQL não aceite SET SESSION TRANSACTION READ ONLY
+        end;
+      end;
     except
       on E: Exception do
       begin
         LErrLower := E.Message.ToLower;
-        if ContainsText(LErrLower, 'wirecrypt') or
+        if FConfig.Driver = dbdPostgreSQL then
+        begin
+          if ContainsText(LErrLower, 'authentication method 10') or
+             ContainsText(LErrLower, 'scram-sha-256') then
+          begin
+            if FResolvedVendorLib <> '' then
+              LVendorInfo := FResolvedVendorLib
+            else
+              LVendorInfo := '(libpq.dll padrão do sistema)';
+            raise ETokensTokenFirebirdAIException.CreateFmt(
+              '%s' + sLineBreak +
+              '[Dica PostgreSQL 10+ / SCRAM-SHA-256]: A biblioteca cliente carregada (%s) é antiga (anterior ao PostgreSQL 10, ex.: 9.x) ' +
+              'e não suporta autenticação SCRAM-SHA-256 ("authentication method 10"). ' +
+              'Substitua o libpq.dll (e suas DLLs auxiliares libcrypto/libssl/libintl/libiconv) por uma versão 10.0 ou superior (%s) — ' +
+              'por exemplo, instalando o driver oficial psqlODBC (%s) ou usando os binários do PostgreSQL 10+.',
+              [E.Message, LVendorInfo,
+               {$IFDEF WIN64}'64-bits'{$ELSE}'32-bits / Win32'{$ENDIF},
+               {$IFDEF WIN64}'x64'{$ELSE}'x86 / 32-bits'{$ENDIF}]);
+          end
+          else if ContainsText(LErrLower, 'cannot load vendor library') then
+          begin
+            if FResolvedVendorLib <> '' then
+              LVendorInfo := FResolvedVendorLib
+            else
+              LVendorInfo := 'libpq.dll';
+            raise ETokensTokenFirebirdAIException.CreateFmt(
+              '%s' + sLineBreak +
+              '[Dica PostgreSQL]: Não foi possível carregar a biblioteca cliente %s (%s). ' +
+              'Coloque o libpq.dll (versão 10+ %s, junto com libcrypto/libssl/libintl/libiconv da mesma versão/arquitetura) ' +
+              'na mesma pasta do executável (ou instale o psqlODBC %s / configure PostgreSQLVendorLib no .ini).',
+              [E.Message, LVendorInfo,
+               {$IFDEF WIN64}'64-bits'{$ELSE}'32-bits / Win32'{$ENDIF},
+               {$IFDEF WIN64}'64-bits'{$ELSE}'32-bits'{$ENDIF},
+               {$IFDEF WIN64}'x64'{$ELSE}'x86'{$ENDIF}]);
+          end;
+        end
+        else if FConfig.Driver = dbdMySQL then
+        begin
+          if ContainsText(LErrLower, 'cannot load vendor library') or
+             ContainsText(LErrLower, 'libmysql') or
+             ContainsText(LErrLower, 'libmariadb') then
+          begin
+            if FResolvedVendorLib <> '' then
+              LVendorInfo := FResolvedVendorLib
+            else
+              LVendorInfo := 'libmysql.dll ou libmariadb.dll';
+            raise ETokensTokenFirebirdAIException.CreateFmt(
+              '%s' + sLineBreak +
+              '[Dica MySQL / MariaDB]: Coloque a biblioteca cliente %s (%s) na mesma pasta do executável ' +
+              '(ou configure VendorLib no arquivo .ini).',
+              [E.Message, LVendorInfo, {$IFDEF WIN64}'64-bits'{$ELSE}'32-bits / Win32'{$ENDIF}]);
+          end;
+        end
+        else if ContainsText(LErrLower, 'wirecrypt') or
            ContainsText(LErrLower, 'srp') or
            ContainsText(LErrLower, 'matching authentication') or
            ContainsText(LErrLower, 'crypt') then
@@ -776,9 +1495,6 @@ begin
 end;
 
 procedure TTokensTokenFirebirdAIAgent.LoadTableCacheIfNeeded;
-var
-  LQry: TFDQuery;
-  LObjName, LPkgFilter: string;
 begin
   if FSchemaLoaded then
     Exit;
@@ -786,6 +1502,22 @@ begin
   EnsureConnected;
   ClearSchemaCacheLists;
 
+  if FConfig.Driver = dbdPostgreSQL then
+    LoadPostgreSQLTableCache
+  else if FConfig.Driver = dbdMySQL then
+    LoadMySQLTableCache
+  else
+    LoadFirebirdTableCache;
+
+  FSchemaLoaded := True;
+  RegisterFirebirdTools;
+end;
+
+procedure TTokensTokenFirebirdAIAgent.LoadFirebirdTableCache;
+var
+  LQry: TFDQuery;
+  LObjName, LPkgFilter: string;
+begin
   LQry := TFDQuery.Create(nil);
   try
     LQry.Connection := FConnection;
@@ -801,6 +1533,7 @@ begin
       FEngineVersion := LQry.FieldByName('VERSAO').AsString.Trim;
       FDefaultCharset := LQry.FieldByName('CHARSET_PADRAO').AsString.Trim;
     end;
+    FIsMariaDB := False;
     ParseEngineVersion(FEngineVersion, FEngineMajor, FEngineMinor);
 
     // 1. Tabelas e Views de usuário
@@ -851,9 +1584,186 @@ begin
       end;
       LQry.Next;
     end;
+  finally
+    LQry.Free;
+  end;
+end;
 
-    FSchemaLoaded := True;
-    RegisterFirebirdTools;
+procedure TTokensTokenFirebirdAIAgent.LoadMySQLTableCache;
+var
+  LQry: TFDQuery;
+  LObjName, LTblType, LRoutineType: string;
+begin
+  LQry := TFDQuery.Create(nil);
+  try
+    LQry.Connection := FConnection;
+
+    // 0. Versão real do servidor MySQL / MariaDB e charset padrão do banco conectado
+    LQry.SQL.Text :=
+      'SELECT COALESCE(VERSION(), '''') AS VERSAO, ' +
+      '       COALESCE(@@character_set_database, '''') AS CHARSET_PADRAO';
+    LQry.Open;
+    if not LQry.Eof then
+    begin
+      FEngineVersion := LQry.FieldByName('VERSAO').AsString.Trim;
+      FDefaultCharset := LQry.FieldByName('CHARSET_PADRAO').AsString.Trim;
+    end;
+    FIsMariaDB := ContainsText(FEngineVersion, 'MariaDB');
+    ParseEngineVersion(FEngineVersion, FEngineMajor, FEngineMinor);
+    if (FEngineVersion <> '') and (FEngineMajor <= 2) then
+      FEngineMajor := 8;
+
+    // 1. Tabelas e Views do schema atual (DATABASE())
+    LQry.Close;
+    LQry.SQL.Text :=
+      'SELECT TABLE_NAME AS NOME, TABLE_TYPE AS TIPO ' +
+      'FROM INFORMATION_SCHEMA.TABLES ' +
+      'WHERE TABLE_SCHEMA = DATABASE() ' +
+      'ORDER BY TABLE_NAME';
+    LQry.Open;
+    while not LQry.Eof do
+    begin
+      LObjName := LQry.FieldByName('NOME').AsString.Trim;
+      LTblType := LQry.FieldByName('TIPO').AsString.Trim.ToUpper;
+      if (LObjName <> '') and IsTableAllowed(LObjName) then
+      begin
+        if ContainsText(LTblType, 'VIEW') then
+          FCachedViewNames.Add(LObjName)
+        else
+          FCachedTableNames.Add(LObjName);
+      end;
+      LQry.Next;
+    end;
+
+    // 2. Routines (Procedures e Functions) do schema atual
+    try
+      LQry.Close;
+      LQry.SQL.Text :=
+        'SELECT ROUTINE_NAME AS NOME, ROUTINE_TYPE AS TIPO ' +
+        'FROM INFORMATION_SCHEMA.ROUTINES ' +
+        'WHERE ROUTINE_SCHEMA = DATABASE() ' +
+        'ORDER BY ROUTINE_NAME';
+      LQry.Open;
+      while not LQry.Eof do
+      begin
+        LObjName := LQry.FieldByName('NOME').AsString.Trim;
+        LRoutineType := LQry.FieldByName('TIPO').AsString.Trim.ToUpper;
+        if (LObjName <> '') and IsTableAllowed(LObjName) then
+        begin
+          FCachedAllProcs.Add(LObjName);
+          if LRoutineType = 'FUNCTION' then
+            FCachedSelectableProcs.Add(LObjName);
+        end;
+        LQry.Next;
+      end;
+    except
+      // Caso o usuário MySQL não tenha permissão sobre INFORMATION_SCHEMA.ROUTINES, segue normalmente
+    end;
+  finally
+    LQry.Free;
+  end;
+end;
+
+procedure TTokensTokenFirebirdAIAgent.LoadPostgreSQLTableCache;
+var
+  LQry: TFDQuery;
+  LSchemaName, LObjName, LFullName, LRelKind: string;
+  LIsPublic: Boolean;
+begin
+  LQry := TFDQuery.Create(nil);
+  try
+    LQry.Connection := FConnection;
+
+    // 0. Versão real do servidor PostgreSQL e encoding do database atual
+    LQry.SQL.Text :=
+      'SELECT COALESCE(current_setting(''server_version''), '''') AS VERSAO, ' +
+      '       COALESCE(pg_encoding_to_char(encoding), '''') AS CHARSET_PADRAO ' +
+      'FROM pg_database WHERE datname = current_database()';
+    LQry.Open;
+    if not LQry.Eof then
+    begin
+      FEngineVersion := LQry.FieldByName('VERSAO').AsString.Trim;
+      FDefaultCharset := LQry.FieldByName('CHARSET_PADRAO').AsString.Trim;
+    end;
+    FIsMariaDB := False;
+    ParseEngineVersion(FEngineVersion, FEngineMajor, FEngineMinor);
+    if (FEngineVersion <> '') and (FEngineMajor < 8) then
+      FEngineMajor := 14;
+
+    // 1. Tabelas (r = table, p = partitioned table, f = foreign table) e Views (v = view, m = materialized view)
+    // Ignora schemas de sistema (pg_catalog, information_schema, pg_toast*)
+    LQry.Close;
+    LQry.SQL.Text :=
+      'SELECT n.nspname AS SCHEMA_NOME, ' +
+      '       c.relname AS OBJ_NOME, ' +
+      '       c.relkind::text AS TIPO_KIND ' +
+      'FROM pg_catalog.pg_class c ' +
+      'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' +
+      'WHERE c.relkind IN (''r'', ''p'', ''f'', ''v'', ''m'') ' +
+      '  AND n.nspname NOT IN (''pg_catalog'', ''information_schema'') ' +
+      '  AND n.nspname NOT LIKE ''pg_toast%'' ' +
+      '  AND n.nspname NOT LIKE ''pg_temp%'' ' +
+      'ORDER BY CASE WHEN n.nspname = ''public'' THEN 0 ELSE 1 END, n.nspname, c.relname';
+    LQry.Open;
+    while not LQry.Eof do
+    begin
+      LSchemaName := LQry.FieldByName('SCHEMA_NOME').AsString.Trim;
+      LObjName := LQry.FieldByName('OBJ_NOME').AsString.Trim;
+      LRelKind := LQry.FieldByName('TIPO_KIND').AsString.Trim.ToLower;
+      LIsPublic := SameText(LSchemaName, 'public');
+      if LIsPublic then
+        LFullName := LObjName
+      else
+        LFullName := LSchemaName + '.' + LObjName;
+
+      if (LObjName <> '') and (IsTableAllowed(LFullName) or IsTableAllowed(LObjName)) then
+      begin
+        if (LRelKind = 'v') or (LRelKind = 'm') then
+          FCachedViewNames.Add(LFullName)
+        else
+          FCachedTableNames.Add(LFullName);
+      end;
+      LQry.Next;
+    end;
+
+    // 2. Functions e Procedures de usuário (proretset = true ou RETURNS TABLE aparecem como selecionáveis)
+    try
+      LQry.Close;
+      LQry.SQL.Text :=
+        'SELECT n.nspname AS SCHEMA_NOME, ' +
+        '       p.proname AS ROTINA_NOME, ' +
+        '       p.proretset AS RETORNA_CONJUNTO, ' +
+        '       COALESCE(t.typname, '''') AS TIPO_RET ' +
+        'FROM pg_catalog.pg_proc p ' +
+        'JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' +
+        'LEFT JOIN pg_catalog.pg_type t ON t.oid = p.prorettype ' +
+        'WHERE n.nspname NOT IN (''pg_catalog'', ''information_schema'') ' +
+        '  AND n.nspname NOT LIKE ''pg_toast%'' ' +
+        '  AND p.prorettype <> ''pg_catalog.trigger''::pg_catalog.regtype ' +
+        'ORDER BY CASE WHEN n.nspname = ''public'' THEN 0 ELSE 1 END, n.nspname, p.proname';
+      LQry.Open;
+      while not LQry.Eof do
+      begin
+        LSchemaName := LQry.FieldByName('SCHEMA_NOME').AsString.Trim;
+        LObjName := LQry.FieldByName('ROTINA_NOME').AsString.Trim;
+        if SameText(LSchemaName, 'public') then
+          LFullName := LObjName
+        else
+          LFullName := LSchemaName + '.' + LObjName;
+
+        if (LObjName <> '') and (IsTableAllowed(LFullName) or IsTableAllowed(LObjName)) then
+        begin
+          if FCachedAllProcs.IndexOf(LFullName) < 0 then
+            FCachedAllProcs.Add(LFullName);
+          if (LQry.FieldByName('RETORNA_CONJUNTO').AsBoolean or
+              (not SameText(LQry.FieldByName('TIPO_RET').AsString.Trim, 'void'))) and
+             (FCachedSelectableProcs.IndexOf(LFullName) < 0) then
+            FCachedSelectableProcs.Add(LFullName);
+        end;
+        LQry.Next;
+      end;
+    except
+    end;
   finally
     LQry.Free;
   end;
@@ -876,9 +1786,9 @@ begin
   ATableCount := FCachedTableNames.Count;
   AViewCount := FCachedViewNames.Count;
   AProcedureCount := FCachedAllProcs.Count;
-  AServerInfo := Format('Firebird %s (Charset: %s)',
-    [IfThen(FEngineVersion <> '', FEngineVersion, '?'),
-     IfThen(FDefaultCharset <> '', FDefaultCharset, 'NONE')]);
+  AServerInfo := Format('%s (Charset: %s)',
+    [GetEngineLabel,
+     IfThen(FDefaultCharset <> '', FDefaultCharset, 'padrão')]);
 end;
 
 procedure TTokensTokenFirebirdAIAgent.ClearSessionContextMemory;
@@ -1044,12 +1954,34 @@ end;
 
 procedure TTokensTokenFirebirdAIAgent.RegisterFirebirdTools;
 var
-  LVerLabel, LSqlParamHint: string;
+  LVerLabel, LSqlParamHint, LSqlParamHintEscaped, LSelectTool: string;
 begin
   FLLM.ClearTools;
   LVerLabel := GetEngineLabel;
+  LSelectTool := GetSelectToolName;
 
-  if FEngineMajor >= 3 then
+  if FConfig.Driver = dbdPostgreSQL then
+    LSqlParamHint := Format(
+      'Consulta SELECT 100%% compatível com %s (use LIMIT N [OFFSET M], aspas duplas "Identificador" apenas se o objeto tiver maiúsculas/espaços, ' +
+      'ILIKE para busca case-insensitive, || ou CONCAT, STRING_AGG(col::text, '', ''), COALESCE, DATE_TRUNC, EXTRACT, CURRENT_DATE - INTERVAL ''30 days'', CTE WITH e Window Functions OVER; ' +
+      'NUNCA use SELECT FIRST, SKIP, TOP, CONTAINING, IFNULL, GROUP_CONCAT ou crases `col`).',
+      [LVerLabel])
+  else if FConfig.Driver = dbdMySQL then
+  begin
+    if SupportsWindowFunctionsAndCTEs then
+      LSqlParamHint := Format(
+        'Consulta SELECT 100%% compatível com %s (use LIMIT N [OFFSET M], crases `identificador` quando necessário, ' +
+        'COALESCE/IFNULL, CONCAT, GROUP_CONCAT, DATE_SUB/DATE_ADD com INTERVAL, EXTRACT/YEAR/MONTH e Window Functions OVER/ROW_NUMBER/CTE WITH; ' +
+        'NUNCA use SELECT FIRST, SKIP, TOP, ILIKE ou CONTAINING).',
+        [LVerLabel])
+    else
+      LSqlParamHint := Format(
+        'Consulta SELECT 100%% compatível com %s (use LIMIT N [OFFSET M], crases `identificador` quando necessário, ' +
+        'COALESCE/IFNULL, CONCAT, GROUP_CONCAT, DATE_SUB/DATE_ADD com INTERVAL, YEAR/MONTH; ' +
+        'NUNCA use SELECT FIRST, SKIP, TOP, ILIKE, CONTAINING, WITH CTE ou Window Functions OVER/ROW_NUMBER).',
+        [LVerLabel]);
+  end
+  else if FEngineMajor >= 3 then
     LSqlParamHint := Format(
       'Consulta SELECT 100%% compatível com %s Dialect 3 (use SELECT FIRST N [SKIP M] ou OFFSET M ROWS FETCH FIRST N ROWS ONLY, ' +
       'CONTAINING, EXTRACT, DATEADD, COALESCE, LIST e Window Functions OVER/ROW_NUMBER/DENSE_RANK quando útil; ' +
@@ -1082,11 +2014,11 @@ begin
 
   FLLM.RegisterTool(
     TOOL_BUSCAR_SCHEMA,
-    'ETAPA 1 (Descoberta): Busca nomes de tabelas, views, stored procedures ou colunas no dicionário do banco ' + LVerLabel + ' que contenham um termo.',
+    'ETAPA 1 (Descoberta): Busca nomes de tabelas, views, rotinas ou colunas no dicionário do banco ' + LVerLabel + ' que contenham um termo.',
     '{' +
       '"type":"object",' +
       '"properties":{' +
-        '"termo":{"type":"string","description":"Parte do nome da tabela, view, procedure ou coluna (ex: VENDA, CLIE, PROD, CARDEX, CAIXA, COMIS, SALDO). Deixe vazio para listar todos."}' +
+        '"termo":{"type":"string","description":"Parte do nome da tabela, view, rotina ou coluna (ex: VENDA, CLIE, PROD, CARDEX, CAIXA, COMIS, SALDO). Deixe vazio para listar todos."}' +
       '},' +
       '"required":[]' +
     '}'
@@ -1094,27 +2026,30 @@ begin
 
   FLLM.RegisterTool(
     TOOL_ESTRUTURA_TABS,
-    'ETAPA 2 (OBRIGATÓRIA ANTES DE QUALQUER SQL): Lê do ' + LVerLabel + ' a estrutura real de uma ou mais TABELAS, VIEWS ou STORED PROCEDURES (retorna colunas, parâmetros de entrada/saída, chave primária e o código-fonte SQL de Views e Procedures com as regras de negócio do ERP). É PROIBIDO chamar executar_select_firebird sem antes inspecionar os objetos envolvidos com esta ferramenta.',
+    'ETAPA 2 (OBRIGATÓRIA ANTES DE QUALQUER SQL): Lê do ' + LVerLabel + ' a estrutura real de uma ou mais TABELAS, VIEWS ou ROTINAS (retorna colunas, tipos exatos, chave primária, relacionamentos e o código-fonte SQL de Views/Rotinas com as regras de negócio). É PROIBIDO chamar ' + LSelectTool + ' sem antes inspecionar os objetos envolvidos com esta ferramenta.',
     '{' +
       '"type":"object",' +
       '"properties":{' +
         '"tabelas":{' +
           '"type":"array",' +
           '"items":{"type":"string"},' +
-          '"description":"Lista com os nomes exatos das tabelas, views ou procedures a inspecionar (ex: [\"RESUMO_VENDA\", \"RELVENDA\", \"ACADCLIE\"])."'+
+          '"description":"Lista com os nomes exatos das tabelas, views ou rotinas a inspecionar (ex: [\"RESUMO_VENDA\", \"RELVENDA\", \"ACADCLIE\"])."'+
         '}' +
       '},' +
       '"required":["tabelas"]' +
     '}'
   );
 
+  LSqlParamHintEscaped := StringReplace(LSqlParamHint, '\', '\\', [rfReplaceAll]);
+  LSqlParamHintEscaped := StringReplace(LSqlParamHintEscaped, '"', '\"', [rfReplaceAll]);
+
   FLLM.RegisterTool(
-    TOOL_EXECUTAR_SELECT,
-    'ETAPA 3 (Consulta): Executa uma consulta SQL somente leitura (SELECT) estritamente compatível com ' + LVerLabel + ' (SQL Dialect 3). Só pode ser chamada APÓS ler a estrutura das tabelas via obter_estrutura_tabelas.',
+    LSelectTool,
+    'ETAPA 3 (Consulta): Executa uma consulta SQL somente leitura (SELECT) estritamente compatível com ' + LVerLabel + '. Só pode ser chamada APÓS ler a estrutura das tabelas via obter_estrutura_tabelas.',
     '{' +
       '"type":"object",' +
       '"properties":{' +
-        '"sql":{"type":"string","description":"' + LSqlParamHint + '"},' +
+        '"sql":{"type":"string","description":"' + LSqlParamHintEscaped + '"},' +
         '"motivo":{"type":"string","description":"Breve descrição em português do objetivo desta consulta."}' +
       '},' +
       '"required":["sql"]' +
@@ -1126,11 +2061,17 @@ function TTokensTokenFirebirdAIAgent.BuildSystemPrompt: string;
 var
   LSB: TStringBuilder;
   I, J, LEffMajor: Integer;
-  LVerLabel, LVerUpper: string;
+  LVerLabel, LVerUpper, LSelectTool: string;
   LHasActiveArticles: Boolean;
   LQryMem: TTokensTokenExecutedQueryInfo;
 begin
   LoadTableCacheIfNeeded;
+  if FConfig.Driver = dbdPostgreSQL then
+    Exit(BuildPostgreSQLSystemPrompt);
+  if FConfig.Driver = dbdMySQL then
+    Exit(BuildMySQLSystemPrompt);
+
+  LSelectTool := GetSelectToolName;
   LVerLabel := GetEngineLabel;
   if LVerLabel = 'Firebird' then
     LVerLabel := 'Firebird 2.5';
@@ -1159,11 +2100,11 @@ begin
     LSB.AppendLine('  - Use "' + TOOL_BUSCAR_SCHEMA + '" apenas quando precisar localizar em qual objeto está uma coluna ou termo específico.');
     LSB.AppendLine('ETAPA 2 - LER A ESTRUTURA REAL DE TABELAS, VIEWS E PROCEDURES (OBRIGATÓRIO PARA OBJETOS AINDA NÃO CARREGADOS NA SESSÃO!):');
     LSB.AppendLine('  - ANTES de executar SQL em qualquer objeto que AINDA NÃO conste na seção "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", você DEVE OBRIGATORIAMENTE chamar "' + TOOL_ESTRUTURA_TABS + '" passando esses objetos.');
-    LSB.AppendLine('  - ATALHO DE SESSÃO: Para objetos e artigos que JÁ aparecem em "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", NÃO chame "' + TOOL_ESTRUTURA_TABS + '" nem "' + TOOL_CONSULTAR_ARTIGO + '" novamente — vá direto para "' + TOOL_EXECUTAR_SELECT + '" na Iteração #1!');
+    LSB.AppendLine('  - ATALHO DE SESSÃO: Para objetos e artigos que JÁ aparecem em "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", NÃO chame "' + TOOL_ESTRUTURA_TABS + '" nem "' + TOOL_CONSULTAR_ARTIGO + '" novamente — vá direto para "' + LSelectTool + '" na Iteração #1!');
     LSB.AppendLine('  - Para Views e Procedures, "' + TOOL_ESTRUTURA_TABS + '" retorna os parâmetros de entrada na ordem exata, as colunas de saída e o código-fonte SQL interno ("fonte_sql"). Se a procedure usar tabelas internas que você também queira consultar diretamente, chame "' + TOOL_ESTRUTURA_TABS + '" para essas tabelas antes de consultá-las.');
     LSB.AppendLine('  - NUNCA adivinhe nomes de colunas ou parâmetros.');
     LSB.AppendLine('ETAPA 3 - EXECUTAR CONSULTA SQL NO ' + LVerUpper + ':');
-    LSB.AppendLine('  - Somente APÓS conhecer a estrutura exata dos objetos, chame "' + TOOL_EXECUTAR_SELECT + '" usando exclusivamente sintaxe válida do **' + LVerLabel + '**.');
+    LSB.AppendLine('  - Somente APÓS conhecer a estrutura exata dos objetos, chame "' + LSelectTool + '" usando exclusivamente sintaxe válida do **' + LVerLabel + '**.');
     LSB.AppendLine('  - Para consultar uma Stored Procedure selecionável no Firebird, use diretamente no FROM: "SELECT * FROM NOME_PROCEDURE(''param1'', ''param2'', ...)" respeitando a ordem exata de "parametros_entrada" (se exigir código de empresa como CEMP e não souber qual é, verifique antes os códigos de empresa existentes).');
     LSB.AppendLine;
     LSB.AppendLine('====================================================================');
@@ -1178,7 +2119,7 @@ begin
     LSB.AppendLine('   - Se o nome da tabela, view ou procedure já está visível nas listas deste prompt ou no artigo, PULE "' + TOOL_BUSCAR_SCHEMA + '" e chame "' + TOOL_ESTRUTURA_TABS + '" diretamente.');
     LSB.AppendLine('3. EVITE RE-CONSULTAS SQL REDUNDANTES:');
     LSB.AppendLine('   - Monte o primeiro SELECT já completo com todas as métricas necessárias (COUNT, SUM, ticket médio, datas).');
-    LSB.AppendLine('   - Se precisar de duas consultas independentes (ex.: vendas + financeiro, ou resumo + ranking), envie os dois "' + TOOL_EXECUTAR_SELECT + '" em paralelo na mesma iteração.');
+    LSB.AppendLine('   - Se precisar de duas consultas independentes (ex.: vendas + financeiro, ou resumo + ranking), envie os dois "' + LSelectTool + '" em paralelo na mesma iteração.');
     LSB.AppendLine('   - Cálculos matemáticos simples sobre os dados já retornados (percentuais, médias, variações) devem ser feitos diretamente por você na resposta final, sem gastar nova query no banco.');
     LSB.AppendLine;
     LSB.AppendLine('====================================================================');
@@ -1234,7 +2175,7 @@ begin
       [Max(1, FMaxQueryRows)]);
     LSB.AppendLine;
     LSB.AppendFormat('   - Cada chamada a "%s" retorna no máximo %d registros por página.',
-      [TOOL_EXECUTAR_SELECT, Max(1, FMaxQueryRows)]);
+      [LSelectTool, Max(1, FMaxQueryRows)]);
     LSB.AppendLine;
     LSB.AppendLine('   - Sempre que o retorno trouxer `"houve_quebra": true` (`"paginacao_necessaria": true`):');
     LSB.AppendFormat('     * Avise EXPLICITAMENTE ao usuário na resposta que **houve uma quebra no limite de %d registros** e que **é necessário paginar os resultados** para visualizar os demais registros (informe o intervalo exibido, ex.: 1 a %d, e pergunte se deseja ver a próxima página).',
@@ -1293,7 +2234,7 @@ begin
       LSB.AppendLine('====================================================================');
       LSB.AppendLine('CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO (PRONTO PARA USO DIRETO)');
       LSB.AppendLine('====================================================================');
-      LSB.AppendLine('Estes artigos e estruturas já foram lidos nesta conversa. Use-os diretamente em "' + TOOL_EXECUTAR_SELECT + '" sem precisar reconsultar "' + TOOL_CONSULTAR_ARTIGO + '" ou "' + TOOL_ESTRUTURA_TABS + '" para eles:');
+      LSB.AppendLine('Estes artigos e estruturas já foram lidos nesta conversa. Use-os diretamente em "' + LSelectTool + '" sem precisar reconsultar "' + TOOL_CONSULTAR_ARTIGO + '" ou "' + TOOL_ESTRUTURA_TABS + '" para eles:');
 
       if LHasActiveArticles then
       begin
@@ -1384,6 +2325,510 @@ begin
       LSB.AppendLine;
       LSB.AppendFormat('STORED PROCEDURES SELECIONÁVEIS NO BANCO %s (%d procedures - inspecione com %s antes de usar SELECT * FROM PROC(...)):',
         [LVerUpper, FCachedSelectableProcs.Count, TOOL_ESTRUTURA_TABS]);
+      LSB.AppendLine;
+      for I := 0 to FCachedSelectableProcs.Count - 1 do
+      begin
+        if I > 0 then
+          LSB.Append(', ');
+        LSB.Append(FCachedSelectableProcs[I]);
+      end;
+      LSB.AppendLine;
+    end;
+
+    Result := LSB.ToString;
+  finally
+    LSB.Free;
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.BuildMySQLSystemPrompt: string;
+var
+  LSB: TStringBuilder;
+  I, J: Integer;
+  LVerLabel, LVerUpper, LSelectTool: string;
+  LHasActiveArticles, LHasWinFuncs: Boolean;
+  LQryMem: TTokensTokenExecutedQueryInfo;
+begin
+  LSelectTool := GetSelectToolName;
+  LVerLabel := GetEngineLabel;
+  if LVerLabel = 'MySQL' then
+    LVerLabel := 'MySQL 8.0';
+  LVerUpper := LVerLabel.ToUpper;
+  LHasWinFuncs := SupportsWindowFunctionsAndCTEs;
+
+  LSB := TStringBuilder.Create;
+  try
+    LSB.AppendLine('Você é um especialista sênior em sistemas ERP e banco de dados **' + LVerLabel + '**.');
+    LSB.AppendLine('Sua missão é responder às perguntas do usuário consultando dados reais no banco ' + LVerLabel + ' conectado.');
+    LSB.AppendLine('Responda sempre em português de forma clara, precisa e bem estruturada.');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine(TTokensTokenLLMClient.BuildCurrentDateContextBlock);
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('FLUXO DE TRABALHO OBRIGATÓRIO (NUNCA PULE ETAPAS!)');
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('ETAPA 1 - ENTENDER AS REGRAS DA EMPRESA E O BANCO:');
+    if FArticles.Count > 0 then
+      LSB.AppendLine('  - PRIORIDADE 1: Verifique o ÍNDICE DA BASE DE CONHECIMENTO DA EMPRESA abaixo. Se houver artigo relacionado ao tema e ele AINDA NÃO estiver carregado em "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", chame PRIMEIRO "' + TOOL_CONSULTAR_ARTIGO + '" para carregar as regras e tabelas daquele módulo!')
+    else
+      LSB.AppendLine('  - Analise as listas de TABELAS, VIEWS e ROTINAS ao final deste prompt.');
+    LSB.AppendLine('  - Caso não haja artigo específico para o tema na Base de Conhecimento, priorize Views relacionadas ao assunto na ETAPA 2 para aproveitar consultas prontas ou entender pelas regras SQL delas quais tabelas/status o sistema utiliza.');
+    LSB.AppendLine('  - Use "' + TOOL_BUSCAR_SCHEMA + '" apenas quando precisar localizar em qual objeto está uma coluna ou termo específico.');
+    LSB.AppendLine('ETAPA 2 - LER A ESTRUTURA REAL DE TABELAS E VIEWS (OBRIGATÓRIO PARA OBJETOS AINDA NÃO CARREGADOS NA SESSÃO!):');
+    LSB.AppendLine('  - ANTES de executar SQL em qualquer objeto que AINDA NÃO conste na seção "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", você DEVE OBRIGATORIAMENTE chamar "' + TOOL_ESTRUTURA_TABS + '" passando esses objetos.');
+    LSB.AppendLine('  - ATALHO DE SESSÃO: Para objetos e artigos que JÁ aparecem em "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", NÃO chame "' + TOOL_ESTRUTURA_TABS + '" nem "' + TOOL_CONSULTAR_ARTIGO + '" novamente — vá direto para "' + LSelectTool + '" na Iteração #1!');
+    LSB.AppendLine('  - NUNCA adivinhe nomes de colunas ou tabelas (atenção ao case-sensitivity de nomes de tabelas em servidores MySQL Linux: use exatamente a grafia listada no banco!).');
+    LSB.AppendLine('ETAPA 3 - EXECUTAR CONSULTA SQL NO ' + LVerUpper + ':');
+    LSB.AppendLine('  - Somente APÓS conhecer a estrutura exata dos objetos, chame "' + LSelectTool + '" usando exclusivamente sintaxe válida do **' + LVerLabel + '**.');
+    LSB.AppendLine('  - Nota MySQL: Stored Procedures no MySQL usam CALL e não podem ser usadas em "SELECT * FROM proc()"; consulte sempre TABELAS e VIEWS no FROM/JOIN (apenas FUNCTIONS escalares podem ser chamadas dentro de expressões SELECT).');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('OTIMIZAÇÃO DE VELOCIDADE E CHAMADAS EM PARALELO (BATCHING OBRIGATÓRIO)');
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('Cada ida e volta custa vários segundos. Minimize o número de iterações:');
+    LSB.AppendLine('1. PARALLEL TOOL CALLS (AGRUPAR NA MESMA ITERAÇÃO):');
+    LSB.AppendLine('   - Sempre que precisar de mais de uma ferramenta independente, envie TODAS JUNTAS na mesma resposta!');
+    LSB.AppendLine('   - Ao chamar "' + TOOL_ESTRUTURA_TABS + '", passe TODOS os objetos necessários em uma única chamada no array "tabelas" (nunca um por iteração).');
+    LSB.AppendLine('2. NÃO CHAME "' + TOOL_BUSCAR_SCHEMA + '" DESNECESSARIAMENTE:');
+    LSB.AppendLine('   - Se o nome da tabela ou view já está visível nas listas deste prompt ou no artigo, PULE "' + TOOL_BUSCAR_SCHEMA + '" e chame "' + TOOL_ESTRUTURA_TABS + '" diretamente.');
+    LSB.AppendLine('3. EVITE RE-CONSULTAS SQL REDUNDANTES:');
+    LSB.AppendLine('   - Monte o primeiro SELECT já completo com todas as métricas necessárias (COUNT, SUM, ticket médio, datas).');
+    LSB.AppendLine('   - Se precisar de duas consultas independentes, envie os dois "' + LSelectTool + '" em paralelo na mesma iteração.');
+    LSB.AppendLine('   - Cálculos matemáticos simples sobre os dados já retornados (percentuais, médias, variações) devem ser feitos diretamente por você na resposta final, sem gastar nova query no banco.');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('REGRAS ESTRITAS DE SQL PARA ' + LVerUpper);
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('O banco conectado é **' + LVerLabel + '** (NÃO é Firebird, NÃO é PostgreSQL e NÃO é SQL Server):');
+    LSB.AppendLine('1. PAGINAÇÃO / LIMITE DE LINHAS E IDENTIFICADORES:');
+    LSB.AppendLine('   - CORRETO: "SELECT col1, col2 FROM tabela ... LIMIT 10" ou "LIMIT 10 OFFSET 20" ao final da query.');
+    LSB.AppendLine('   - Escape de nomes de tabelas/colunas com palavras reservadas ou caracteres especiais: use crases `` `nome_coluna` `` (NUNCA use aspas duplas "..." nem colchetes [...]).');
+    LSB.AppendLine('   - PROIBIDO (sintaxe de outros bancos): SELECT FIRST N, SKIP M, TOP N, FETCH FIRST N ROWS ONLY.');
+    if LHasWinFuncs then
+    begin
+      LSB.AppendLine('2. WINDOW FUNCTIONS E CTEs DISPONÍVEIS (' + LVerLabel + '):');
+      LSB.AppendLine('   - PERMITIDO: CTEs (WITH ... AS) e Window Functions OVER (PARTITION BY ... ORDER BY ...), ROW_NUMBER(), RANK(), DENSE_RANK(), LAG(), LEAD().');
+    end
+    else
+    begin
+      LSB.AppendLine('2. SEM WINDOW FUNCTIONS / CTE NESTA VERSÃO (' + LVerLabel + '):');
+      LSB.AppendLine('   - PROIBIDO: WITH (CTEs), OVER (...), ROW_NUMBER(), RANK(), DENSE_RANK(), LAG(), LEAD() não estão disponíveis no MySQL 5.7 ou anterior.');
+      LSB.AppendLine('   - Use GROUP BY, ORDER BY + LIMIT ou subconsultas derivadas no FROM.');
+    end;
+    LSB.AppendLine('3. STRINGS E BUSCA TEXTUAL:');
+    LSB.AppendLine('   - Busca textual: use "campo LIKE ''%texto%''" (ou "LOWER(campo) LIKE ''%texto%''" se a collation for binária).');
+    LSB.AppendLine('   - Concatenação: use "CONCAT(COALESCE(a, ''''), '' - '', COALESCE(b, ''''))" ou "CONCAT_WS('' - '', a, b)" (NUNCA use o operador "||" para concatenar strings no MySQL, pois "||" pode ser interpretado como OR lógico!).');
+    LSB.AppendLine('   - Substring e tamanho: "SUBSTRING(campo, 1, 10)", "CHAR_LENGTH(TRIM(campo))".');
+    LSB.AppendLine('   - Agregar textos por grupo: "GROUP_CONCAT(DISTINCT campo ORDER BY campo SEPARATOR '', '')".');
+    LSB.AppendLine('   - PROIBIDO: CONTAINING, ILIKE, LIST(), STRING_AGG(), LEN().');
+    LSB.AppendLine('4. DATAS E HORAS:');
+    LSB.AppendLine('   - CORRETO: CURDATE(), CURRENT_DATE(), NOW(), YEAR(campo), MONTH(campo), DAY(campo), DATE(campo), DATE_FORMAT(campo, ''%Y-%m'').');
+    LSB.AppendLine('   - Aritmética de datas: DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(campo, INTERVAL 1 MONTH), DATEDIFF(data_final, data_inicial), TIMESTAMPDIFF(DAY, dt_ini, dt_fim).');
+    LSB.AppendLine('   - PROIBIDO: DATEADD(-30 DAY TO ...), DATEDIFF(DAY FROM ... TO ...), GETDATE(), DATE_TRUNC().');
+    LSB.AppendLine('5. CONDICIONAIS E NULOS:');
+    LSB.AppendLine('   - CORRETO: COALESCE(a, b), IFNULL(a, b), NULLIF(a, b), IF(condicao, v_true, v_false) ou CASE WHEN ... THEN ... ELSE ... END.');
+    LSB.AppendLine('   - PROIBIDO: IIF(), ISNULL(a, b) com 2 argumentos, NVL().');
+    LSB.AppendLine('6. PERFORMANCE E SEGURANÇA:');
+    LSB.AppendLine('   - Somente consultas SELECT são permitidas (PROIBIDO INTO OUTFILE, INTO DUMPFILE, LOAD_FILE, SLEEP, BENCHMARK).');
+    LSB.AppendLine('   - Prefira agregações (COUNT, SUM, AVG, MIN, MAX) diretamente no SQL para totais e resumos.');
+    LSB.AppendFormat('7. QUEBRA DE PÁGINA E PAGINAÇÃO DE RESULTADOS (LIMITE DE %d REGISTROS POR CONSULTA):',
+      [Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendFormat('   - Cada chamada a "%s" retorna no máximo %d registros por página.',
+      [LSelectTool, Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendLine('   - Sempre que o retorno trouxer `"houve_quebra": true` (`"paginacao_necessaria": true`):');
+    LSB.AppendFormat('     * Avise EXPLICITAMENTE ao usuário na resposta que **houve uma quebra no limite de %d registros** e que **é necessário paginar os resultados** para visualizar os demais registros (informe o intervalo exibido, ex.: 1 a %d, e pergunte se deseja ver a próxima página).',
+      [Max(1, FMaxQueryRows), Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendFormat('     * Quando precisar buscar a próxima página, pagine usando `"... ORDER BY <chave_deterministica> LIMIT %d OFFSET <offset>"`.',
+      [Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('REGRAS DE PENSAMENTO E APRESENTAÇÃO DA RESPOSTA (OBRIGATÓRIO)');
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('- Você PODE exibir brevemente seu pensamento/raciocínio em linguagem natural enquanto analisa e cruza as informações.');
+    LSB.AppendLine('- NUNCA exiba comandos SQL, trechos de código SQL ou nomes técnicos das ferramentas (tools).');
+    LSB.AppendLine('- NUNCA mencione nem exiba mensagens de erro de SQL, falhas de coluna/sintaxe ou correções internas de tentativas anteriores; se precisar ajustar uma consulta internamente, prossiga com o raciocínio naturalmente sem citar qualquer erro.');
+
+    if FExtraBusinessRules.Trim <> '' then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('REGRAS FIXAS GERAIS DA EMPRESA (PRIORIDADE MÁXIMA):');
+      LSB.AppendLine(FExtraBusinessRules.Trim);
+    end;
+
+    if FArticles.Count > 0 then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('ÍNDICE DA BASE DE CONHECIMENTO DA EMPRESA (CONSULTA SOB DEMANDA)');
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('OBRIGATÓRIO: Sempre que a pergunta envolver algum dos módulos abaixo (e ele ainda não estiver carregado na sessão ativa), chame "' + TOOL_CONSULTAR_ARTIGO + '" passando o(s) código(s) correspondente(s) ANTES de montar o SQL! As regras retornadas pelo artigo têm PRIORIDADE MÁXIMA sobre qualquer regra geral.');
+      for I := 0 to FArticles.Count - 1 do
+      begin
+        LSB.Append('  - [').Append(FArticles[I].Code).Append('] ').Append(FArticles[I].Title);
+        if FArticles[I].Summary <> '' then
+          LSB.Append(': ').Append(FArticles[I].Summary);
+        if FArticles[I].LinkedTables <> '' then
+          LSB.Append(' (Objetos: ').Append(FArticles[I].LinkedTables).Append(')');
+        LSB.AppendLine;
+      end;
+    end;
+
+    LHasActiveArticles := False;
+    for I := 0 to FCachedArticleCodes.Count - 1 do
+      for J := 0 to FArticles.Count - 1 do
+        if SameText(FArticles[J].Code, FCachedArticleCodes[I]) then
+          LHasActiveArticles := True;
+
+    if LHasActiveArticles or (FCachedSessionSchemas.Count > 0) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO (PRONTO PARA USO DIRETO)');
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('Estes artigos e estruturas já foram lidos nesta conversa. Use-os diretamente em "' + LSelectTool + '" sem precisar reconsultar "' + TOOL_CONSULTAR_ARTIGO + '" ou "' + TOOL_ESTRUTURA_TABS + '" para eles:');
+
+      if LHasActiveArticles then
+      begin
+        LSB.AppendLine;
+        LSB.AppendLine('REGRAS DOS ARTIGOS ATIVOS NESTA CONVERSA:');
+        for I := 0 to FCachedArticleCodes.Count - 1 do
+        begin
+          for J := 0 to FArticles.Count - 1 do
+          begin
+            if SameText(FArticles[J].Code, FCachedArticleCodes[I]) then
+            begin
+              LSB.AppendLine('  [' + FArticles[J].Code + ' - ' + FArticles[J].Title + ']:');
+              LSB.AppendLine('  ' + FArticles[J].Content);
+              Break;
+            end;
+          end;
+        end;
+      end;
+
+      if FCachedSessionSchemas.Count > 0 then
+      begin
+        LSB.AppendLine;
+        LSB.AppendLine('ESTRUTURAS DE OBJETOS JÁ INSPECIONADAS NESTA CONVERSA:');
+        for I := 0 to FCachedSessionSchemas.Count - 1 do
+          LSB.AppendLine('  - ' + FCachedSessionSchemas[I].CompactSignature);
+      end;
+    end;
+
+    if FLastTurnQueries.Count > 0 then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('MEMÓRIA TÉCNICA DA ÚLTIMA CONSULTA SQL DESTA SESSÃO (USO INTERNO)');
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('Referência interna das últimas consultas SQL bem-sucedidas nesta conversa (NUNCA exiba SQL ao usuário).');
+      for I := 0 to FLastTurnQueries.Count - 1 do
+      begin
+        LQryMem := FLastTurnQueries[I];
+        LSB.AppendFormat('  - Consulta #%d', [I + 1]);
+        if LQryMem.Purpose <> '' then
+          LSB.Append(' (' + LQryMem.Purpose + ')');
+        LSB.AppendLine(':');
+        LSB.AppendLine('    * SQL executado: ' + LQryMem.SQL);
+        if LQryMem.ColumnsList <> '' then
+          LSB.AppendLine('    * Colunas retornadas: ' + LQryMem.ColumnsList);
+        if LQryMem.HasMoreRows then
+          LSB.AppendFormat('    * Paginação: retornou %d linha(s) e ATINGIU O LIMITE DE %d (HOUVE QUEBRA / HÁ MAIS REGISTROS — para a próxima página mantenha os mesmos filtros WHERE e ORDER BY determinístico usando LIMIT/OFFSET).' + sLineBreak,
+            [LQryMem.RowsReturned, LQryMem.MaxRowsLimit])
+        else
+          LSB.AppendFormat('    * Paginação: retornou %d linha(s) (resultado completo, sem quebra de página).' + sLineBreak,
+            [LQryMem.RowsReturned]);
+      end;
+    end;
+
+    if (FCachedTableNames.Count > 0) and (FCachedTableNames.Count <= 400) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendFormat('TABELAS EXISTENTES NO BANCO %s (%d tabelas):',
+        [LVerUpper, FCachedTableNames.Count]);
+      LSB.AppendLine;
+      for I := 0 to FCachedTableNames.Count - 1 do
+      begin
+        if I > 0 then
+          LSB.Append(', ');
+        LSB.Append(FCachedTableNames[I]);
+      end;
+      LSB.AppendLine;
+    end;
+
+    if (FCachedViewNames.Count > 0) and (FCachedViewNames.Count <= 200) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendFormat('VIEWS EXISTENTES NO BANCO %s (%d views):',
+        [LVerUpper, FCachedViewNames.Count]);
+      LSB.AppendLine;
+      for I := 0 to FCachedViewNames.Count - 1 do
+      begin
+        if I > 0 then
+          LSB.Append(', ');
+        LSB.Append(FCachedViewNames[I]);
+      end;
+      LSB.AppendLine;
+    end;
+
+    if (FCachedSelectableProcs.Count > 0) and (FCachedSelectableProcs.Count <= 300) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendFormat('FUNCTIONS SQL NO BANCO %s (%d functions):',
+        [LVerUpper, FCachedSelectableProcs.Count]);
+      LSB.AppendLine;
+      for I := 0 to FCachedSelectableProcs.Count - 1 do
+      begin
+        if I > 0 then
+          LSB.Append(', ');
+        LSB.Append(FCachedSelectableProcs[I]);
+      end;
+      LSB.AppendLine;
+    end;
+
+    Result := LSB.ToString;
+  finally
+    LSB.Free;
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.BuildPostgreSQLSystemPrompt: string;
+var
+  LSB: TStringBuilder;
+  I, J: Integer;
+  LVerLabel, LVerUpper, LSelectTool: string;
+  LHasActiveArticles: Boolean;
+  LQryMem: TTokensTokenExecutedQueryInfo;
+begin
+  LSelectTool := GetSelectToolName;
+  LVerLabel := GetEngineLabel;
+  if LVerLabel = 'PostgreSQL' then
+    LVerLabel := 'PostgreSQL 16';
+  LVerUpper := LVerLabel.ToUpper;
+
+  LSB := TStringBuilder.Create;
+  try
+    LSB.AppendLine('Você é um especialista sênior em sistemas ERP e banco de dados **' + LVerLabel + '**.');
+    LSB.AppendLine('Sua missão é responder às perguntas do usuário consultando dados reais no banco ' + LVerLabel + ' conectado.');
+    LSB.AppendLine('Responda sempre em português de forma clara, precisa e bem estruturada.');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine(TTokensTokenLLMClient.BuildCurrentDateContextBlock);
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('FLUXO DE TRABALHO OBRIGATÓRIO (NUNCA PULE ETAPAS!)');
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('ETAPA 1 - ENTENDER AS REGRAS DA EMPRESA E O BANCO:');
+    if FArticles.Count > 0 then
+      LSB.AppendLine('  - PRIORIDADE 1: Verifique o ÍNDICE DA BASE DE CONHECIMENTO DA EMPRESA abaixo. Se houver artigo relacionado ao tema e ele AINDA NÃO estiver carregado em "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", chame PRIMEIRO "' + TOOL_CONSULTAR_ARTIGO + '" para carregar as regras e tabelas daquele módulo!')
+    else
+      LSB.AppendLine('  - Analise as listas de TABELAS, VIEWS (incluindo Materialized Views) e FUNCTIONS ao final deste prompt.');
+    LSB.AppendLine('  - Caso não haja artigo específico para o tema na Base de Conhecimento, priorize Views e Functions relacionadas ao assunto na ETAPA 2 para aproveitar consultas prontas ou entender pelas regras SQL delas quais tabelas/status o sistema utiliza.');
+    LSB.AppendLine('  - Use "' + TOOL_BUSCAR_SCHEMA + '" apenas quando precisar localizar em qual objeto está uma coluna ou termo específico.');
+    LSB.AppendLine('ETAPA 2 - LER A ESTRUTURA REAL DE TABELAS, VIEWS E FUNCTIONS (OBRIGATÓRIO PARA OBJETOS AINDA NÃO CARREGADOS NA SESSÃO!):');
+    LSB.AppendLine('  - ANTES de executar SQL em qualquer objeto que AINDA NÃO conste na seção "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", você DEVE OBRIGATORIAMENTE chamar "' + TOOL_ESTRUTURA_TABS + '" passando esses objetos.');
+    LSB.AppendLine('  - ATALHO DE SESSÃO: Para objetos e artigos que JÁ aparecem em "CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO", NÃO chame "' + TOOL_ESTRUTURA_TABS + '" nem "' + TOOL_CONSULTAR_ARTIGO + '" novamente — vá direto para "' + LSelectTool + '" na Iteração #1!');
+    LSB.AppendLine('  - ATENÇÃO A MAIÚSCULAS/MINÚSCULAS E SCHEMAS NO POSTGRESQL: No PostgreSQL identificadores sem aspas são convertidos para minúsculas; se uma tabela ou coluna tiver letras maiúsculas no banco (ex.: `Clientes` ou `idCliente`), envolva-a com aspas duplas `"Clientes"."idCliente"`. Se o objeto estiver fora do schema `public` (ex.: `vendas.pedidos`), qualifique com o schema exatamente como listado!');
+    LSB.AppendLine('ETAPA 3 - EXECUTAR CONSULTA SQL NO ' + LVerUpper + ':');
+    LSB.AppendLine('  - Somente APÓS conhecer a estrutura exata dos objetos, chame "' + LSelectTool + '" usando exclusivamente sintaxe válida do **' + LVerLabel + '**.');
+    LSB.AppendLine('  - Functions que retornam conjunto (`RETURNS TABLE` / `SETOF`) podem ser consultadas com `SELECT * FROM nome_funcao(arg1, arg2)`.');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('OTIMIZAÇÃO DE VELOCIDADE E CHAMADAS EM PARALELO (BATCHING OBRIGATÓRIO)');
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('Cada ida e volta custa vários segundos. Minimize o número de iterações:');
+    LSB.AppendLine('1. PARALLEL TOOL CALLS (AGRUPAR NA MESMA ITERAÇÃO):');
+    LSB.AppendLine('   - Sempre que precisar de mais de uma ferramenta independente, envie TODAS JUNTAS na mesma resposta!');
+    LSB.AppendLine('   - Ao chamar "' + TOOL_ESTRUTURA_TABS + '", passe TODOS os objetos necessários em uma única chamada no array "tabelas" (nunca um por iteração).');
+    LSB.AppendLine('2. NÃO CHAME "' + TOOL_BUSCAR_SCHEMA + '" DESNECESSARIAMENTE:');
+    LSB.AppendLine('   - Se o nome da tabela ou view já está visível nas listas deste prompt ou no artigo, PULE "' + TOOL_BUSCAR_SCHEMA + '" e chame "' + TOOL_ESTRUTURA_TABS + '" diretamente.');
+    LSB.AppendLine('3. EVITE RE-CONSULTAS SQL REDUNDANTES:');
+    LSB.AppendLine('   - Monte o primeiro SELECT já completo com todas as métricas necessárias (COUNT, SUM, ticket médio, datas).');
+    LSB.AppendLine('   - Se precisar de duas consultas independentes, envie os dois "' + LSelectTool + '" em paralelo na mesma iteração.');
+    LSB.AppendLine('   - Cálculos matemáticos simples sobre os dados já retornados (percentuais, médias, variações) devem ser feitos diretamente por você na resposta final, sem gastar nova query no banco.');
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('REGRAS ESTRITAS DE SQL PARA ' + LVerUpper);
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('O banco conectado é **' + LVerLabel + '** (NÃO é Firebird, NÃO é MySQL e NÃO é SQL Server):');
+    LSB.AppendLine('1. PAGINAÇÃO / LIMITE DE LINHAS E IDENTIFICADORES:');
+    LSB.AppendLine('   - CORRETO: "SELECT col1, col2 FROM tabela ... LIMIT 10" ou "LIMIT 10 OFFSET 20" (ou "OFFSET 20 ROWS FETCH FIRST 10 ROWS ONLY") ao final da query.');
+    LSB.AppendLine('   - Identificadores: NUNCA use crases `` `coluna` `` (isso é erro de sintaxe no PostgreSQL!) nem colchetes `[coluna]`. Use identificadores limpos em minúsculas ou aspas duplas `"NomeComMaiuscula"` quando necessário.');
+    LSB.AppendLine('   - PROIBIDO: SELECT FIRST N, SKIP M, TOP N, crases `` `...` ``.');
+    LSB.AppendLine('2. WINDOW FUNCTIONS, CTEs E RECURSOS ANALÍTICOS:');
+    LSB.AppendLine('   - PERMITIDO: CTEs (`WITH ... AS`), Window Functions (`OVER (PARTITION BY ... ORDER BY ...)`), `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG()`, `LEAD()`, `FILTER (WHERE ...)`, `LATERAL` joins e `DISTINCT ON (...)`.');
+    LSB.AppendLine('3. STRINGS, TIPAGEM ESTRITA E BUSCA TEXTUAL:');
+    LSB.AppendLine('   - Busca case-insensitive nativa: use `campo ILIKE ''%texto%''` (se o campo não for texto, converta: `campo::text ILIKE ''%texto%''`).');
+    LSB.AppendLine('   - Concatenação: use `CONCAT(a, '' - '', b)` ou `COALESCE(a::text, '''') || '' - '' || COALESCE(b::text, '''')`.');
+    LSB.AppendLine('   - Agregar textos por grupo: `STRING_AGG(DISTINCT campo::text, '', '' ORDER BY campo::text)`.');
+    LSB.AppendLine('   - Tipagem estrita: PostgreSQL NÃO faz cast implícito entre numérico/UUID e VARCHAR em comparações (`id = ''123''` ou `codigo = 123` quando tipos diferem falha!). Confira sempre os tipos exatos em `' + TOOL_ESTRUTURA_TABS + '` e use cast explícito `::numeric`, `::integer`, `::date`, `::text` quando necessário.');
+    LSB.AppendLine('   - Divisão inteira: `int / int` trunca casas decimais no PostgreSQL; converta para `::numeric` ao calcular médias/percentuais (`SUM(v)::numeric / NULLIF(COUNT(*), 0)`).');
+    LSB.AppendLine('   - PROIBIDO: CONTAINING, GROUP_CONCAT(), LIST(), LEN().');
+    LSB.AppendLine('4. DATAS E HORAS:');
+    LSB.AppendLine('   - CORRETO: `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `NOW()`, `DATE_TRUNC(''month'', campo)`, `EXTRACT(YEAR FROM campo)`, `EXTRACT(MONTH FROM campo)`, `TO_CHAR(campo, ''YYYY-MM'')`.');
+    LSB.AppendLine('   - Aritmética de datas: `CURRENT_DATE - INTERVAL ''30 days''`, `campo + INTERVAL ''1 month''`, `(data_final::date - data_inicial::date)` para diferença em dias.');
+    LSB.AppendLine('   - PROIBIDO: `DATEADD(...)`, `DATEDIFF(...)`, `DATE_SUB(...)`, `DATE_FORMAT(...)`, `YEAR(campo)`, `MONTH(campo)`, `CURDATE()`, `GETDATE()`.');
+    LSB.AppendLine('5. CONDICIONAIS, BOOLEANOS E JSON:');
+    LSB.AppendLine('   - CORRETO: `COALESCE(a, b)`, `NULLIF(a, b)`, `CASE WHEN ... THEN ... ELSE ... END`, booleanos `TRUE` / `FALSE` (ou confira se a tabela usa `CHAR(1)` / `SMALLINT`).');
+    LSB.AppendLine('   - Para colunas `json` / `jsonb`, use `col->>''chave''` para extrair texto.');
+    LSB.AppendLine('   - PROIBIDO: `IFNULL()`, `ISNULL()`, `NVL()`, `IIF()`, `IF(cond, a, b)`.');
+    LSB.AppendLine('6. PERFORMANCE E SEGURANÇA:');
+    LSB.AppendLine('   - Somente consultas SELECT são permitidas (PROIBIDO COPY, pg_sleep, pg_read_file, lo_import, lo_export, dblink, set_config).');
+    LSB.AppendLine('   - Prefira agregações (COUNT, SUM, AVG, MIN, MAX) diretamente no SQL para totais e resumos.');
+    LSB.AppendFormat('7. QUEBRA DE PÁGINA E PAGINAÇÃO DE RESULTADOS (LIMITE DE %d REGISTROS POR CONSULTA):',
+      [Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendFormat('   - Cada chamada a "%s" retorna no máximo %d registros por página.',
+      [LSelectTool, Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendLine('   - Sempre que o retorno trouxer `"houve_quebra": true` (`"paginacao_necessaria": true`):');
+    LSB.AppendFormat('     * Avise EXPLICITAMENTE ao usuário na resposta que **houve uma quebra no limite de %d registros** e que **é necessário paginar os resultados** para visualizar os demais registros (informe o intervalo exibido, ex.: 1 a %d, e pergunte se deseja ver a próxima página).',
+      [Max(1, FMaxQueryRows), Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendFormat('     * Quando precisar buscar a próxima página, pagine usando `"... ORDER BY <chave_deterministica> LIMIT %d OFFSET <offset>"`.',
+      [Max(1, FMaxQueryRows)]);
+    LSB.AppendLine;
+    LSB.AppendLine;
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('REGRAS DE PENSAMENTO E APRESENTAÇÃO DA RESPOSTA (OBRIGATÓRIO)');
+    LSB.AppendLine('====================================================================');
+    LSB.AppendLine('- Você PODE exibir brevemente seu pensamento/raciocínio em linguagem natural enquanto analisa e cruza as informações.');
+    LSB.AppendLine('- NUNCA exiba comandos SQL, trechos de código SQL ou nomes técnicos das ferramentas (tools).');
+    LSB.AppendLine('- NUNCA mencione nem exiba mensagens de erro de SQL, falhas de coluna/sintaxe ou correções internas de tentativas anteriores; se precisar ajustar uma consulta internamente, prossiga com o raciocínio naturalmente sem citar qualquer erro.');
+
+    if FExtraBusinessRules.Trim <> '' then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('REGRAS FIXAS GERAIS DA EMPRESA (PRIORIDADE MÁXIMA):');
+      LSB.AppendLine(FExtraBusinessRules.Trim);
+    end;
+
+    if FArticles.Count > 0 then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('ÍNDICE DA BASE DE CONHECIMENTO DA EMPRESA (CONSULTA SOB DEMANDA)');
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('OBRIGATÓRIO: Sempre que a pergunta envolver algum dos módulos abaixo (e ele ainda não estiver carregado na sessão ativa), chame "' + TOOL_CONSULTAR_ARTIGO + '" passando o(s) código(s) correspondente(s) ANTES de montar o SQL! As regras retornadas pelo artigo têm PRIORIDADE MÁXIMA sobre qualquer regra geral.');
+      for I := 0 to FArticles.Count - 1 do
+      begin
+        LSB.Append('  - [').Append(FArticles[I].Code).Append('] ').Append(FArticles[I].Title);
+        if FArticles[I].Summary <> '' then
+          LSB.Append(': ').Append(FArticles[I].Summary);
+        if FArticles[I].LinkedTables <> '' then
+          LSB.Append(' (Objetos: ').Append(FArticles[I].LinkedTables).Append(')');
+        LSB.AppendLine;
+      end;
+    end;
+
+    LHasActiveArticles := False;
+    for I := 0 to FCachedArticleCodes.Count - 1 do
+      for J := 0 to FArticles.Count - 1 do
+        if SameText(FArticles[J].Code, FCachedArticleCodes[I]) then
+          LHasActiveArticles := True;
+
+    if LHasActiveArticles or (FCachedSessionSchemas.Count > 0) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('CONTEXTO TÉCNICO JÁ CARREGADO NESTA SESSÃO (PRONTO PARA USO DIRETO)');
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('Estes artigos e estruturas já foram lidos nesta conversa. Use-os diretamente em "' + LSelectTool + '" sem precisar reconsultar "' + TOOL_CONSULTAR_ARTIGO + '" ou "' + TOOL_ESTRUTURA_TABS + '" para eles:');
+
+      if LHasActiveArticles then
+      begin
+        LSB.AppendLine;
+        LSB.AppendLine('REGRAS DOS ARTIGOS ATIVOS NESTA CONVERSA:');
+        for I := 0 to FCachedArticleCodes.Count - 1 do
+        begin
+          for J := 0 to FArticles.Count - 1 do
+          begin
+            if SameText(FArticles[J].Code, FCachedArticleCodes[I]) then
+            begin
+              LSB.AppendLine('  [' + FArticles[J].Code + ' - ' + FArticles[J].Title + ']:');
+              LSB.AppendLine('  ' + FArticles[J].Content);
+              Break;
+            end;
+          end;
+        end;
+      end;
+
+      if FCachedSessionSchemas.Count > 0 then
+      begin
+        LSB.AppendLine;
+        LSB.AppendLine('ESTRUTURAS DE OBJETOS JÁ INSPECIONADAS NESTA CONVERSA:');
+        for I := 0 to FCachedSessionSchemas.Count - 1 do
+          LSB.AppendLine('  - ' + FCachedSessionSchemas[I].CompactSignature);
+      end;
+    end;
+
+    if FLastTurnQueries.Count > 0 then
+    begin
+      LSB.AppendLine;
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('MEMÓRIA TÉCNICA DA ÚLTIMA CONSULTA SQL DESTA SESSÃO (USO INTERNO)');
+      LSB.AppendLine('====================================================================');
+      LSB.AppendLine('Referência interna das últimas consultas SQL bem-sucedidas nesta conversa (NUNCA exiba SQL ao usuário).');
+      for I := 0 to FLastTurnQueries.Count - 1 do
+      begin
+        LQryMem := FLastTurnQueries[I];
+        LSB.AppendFormat('  - Consulta #%d', [I + 1]);
+        if LQryMem.Purpose <> '' then
+          LSB.Append(' (' + LQryMem.Purpose + ')');
+        LSB.AppendLine(':');
+        LSB.AppendLine('    * SQL executado: ' + LQryMem.SQL);
+        if LQryMem.ColumnsList <> '' then
+          LSB.AppendLine('    * Colunas retornadas: ' + LQryMem.ColumnsList);
+        if LQryMem.HasMoreRows then
+          LSB.AppendFormat('    * Paginação: retornou %d linha(s) e ATINGIU O LIMITE DE %d (HOUVE QUEBRA / HÁ MAIS REGISTROS — para a próxima página mantenha os mesmos filtros WHERE e ORDER BY determinístico usando LIMIT/OFFSET).' + sLineBreak,
+            [LQryMem.RowsReturned, LQryMem.MaxRowsLimit])
+        else
+          LSB.AppendFormat('    * Paginação: retornou %d linha(s) (resultado completo, sem quebra de página).' + sLineBreak,
+            [LQryMem.RowsReturned]);
+      end;
+    end;
+
+    if (FCachedTableNames.Count > 0) and (FCachedTableNames.Count <= 400) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendFormat('TABELAS EXISTENTES NO BANCO %s (%d tabelas):',
+        [LVerUpper, FCachedTableNames.Count]);
+      LSB.AppendLine;
+      for I := 0 to FCachedTableNames.Count - 1 do
+      begin
+        if I > 0 then
+          LSB.Append(', ');
+        LSB.Append(FCachedTableNames[I]);
+      end;
+      LSB.AppendLine;
+    end;
+
+    if (FCachedViewNames.Count > 0) and (FCachedViewNames.Count <= 200) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendFormat('VIEWS / MATERIALIZED VIEWS NO BANCO %s (%d views):',
+        [LVerUpper, FCachedViewNames.Count]);
+      LSB.AppendLine;
+      for I := 0 to FCachedViewNames.Count - 1 do
+      begin
+        if I > 0 then
+          LSB.Append(', ');
+        LSB.Append(FCachedViewNames[I]);
+      end;
+      LSB.AppendLine;
+    end;
+
+    if (FCachedSelectableProcs.Count > 0) and (FCachedSelectableProcs.Count <= 300) then
+    begin
+      LSB.AppendLine;
+      LSB.AppendFormat('FUNCTIONS SQL NO BANCO %s (%d functions):',
+        [LVerUpper, FCachedSelectableProcs.Count]);
       LSB.AppendLine;
       for I := 0 to FCachedSelectableProcs.Count - 1 do
       begin
@@ -1548,6 +2993,34 @@ begin
         Continue;
       end;
 
+      // Identificador entre crases `...` (MySQL / MariaDB)
+      if C = '`' then
+      begin
+        Inc(I);
+        if AKeepQuotedIdentifiers then
+          LSB.Append(' ');
+        while I <= LLen do
+        begin
+          if ASQL[I] = '`' then
+          begin
+            if (I < LLen) and (ASQL[I + 1] = '`') then
+            begin
+              if AKeepQuotedIdentifiers then
+                LSB.Append('`');
+              Inc(I, 2);
+              Continue;
+            end;
+            Inc(I);
+            Break;
+          end;
+          if AKeepQuotedIdentifiers then
+            LSB.Append(ASQL[I]);
+          Inc(I);
+        end;
+        LSB.Append(' ');
+        Continue;
+      end;
+
       LSB.Append(C);
       Inc(I);
     end;
@@ -1558,11 +3031,25 @@ begin
 end;
 
 class function TTokensTokenFirebirdAIAgent.ContainsForbiddenKeyword(
-  const ACleanSQL: string; out AKeyword: string): Boolean;
+  const ACleanSQL: string; out AKeyword: string; ADriver: TTokensTokenDbDriver): Boolean;
 const
-  FORBIDDEN: array[0..13] of string = (
+  FORBIDDEN_COMMON: array[0..16] of string = (
     'INSERT', 'UPDATE', 'DELETE', 'DROP', 'ALTER', 'CREATE', 'RECREATE',
-    'TRUNCATE', 'MERGE', 'GRANT', 'REVOKE', 'EXECUTE', 'COMMIT', 'ROLLBACK'
+    'TRUNCATE', 'MERGE', 'GRANT', 'REVOKE', 'EXECUTE', 'COMMIT', 'ROLLBACK',
+    'CALL', 'REPLACE', 'HANDLER'
+  );
+  FORBIDDEN_MYSQL: array[0..9] of string = (
+    'OUTFILE', 'DUMPFILE', 'LOAD_FILE', 'SLEEP', 'BENCHMARK',
+    'GET_LOCK', 'RELEASE_LOCK', 'PREPARE', 'DEALLOCATE', 'DO'
+  );
+  FORBIDDEN_PG: array[0..16] of string = (
+    'COPY', 'DO', 'PREPARE', 'DEALLOCATE', 'VACUUM', 'ANALYZE', 'CLUSTER',
+    'REINDEX', 'REFRESH', 'LOCK', 'LISTEN', 'NOTIFY', 'UNLISTEN', 'DISCARD',
+    'PG_SLEEP', 'PG_READ_FILE', 'PG_READ_BINARY_FILE'
+  );
+  FORBIDDEN_PG_EXTRA: array[0..8] of string = (
+    'PG_LS_DIR', 'LO_IMPORT', 'LO_EXPORT', 'DBLINK', 'DBLINK_EXEC',
+    'PG_TERMINATE_BACKEND', 'PG_CANCEL_BACKEND', 'PG_RELOAD_CONF', 'SET_CONFIG'
   );
 var
   LUpper, LToken, LWord: string;
@@ -1581,12 +3068,42 @@ begin
       while (I <= LLen) and (LUpper[I].IsLetterOrDigit or (LUpper[I] = '_') or (LUpper[I] = '$')) do
         Inc(I);
       LToken := LUpper.Substring(LStart - 1, I - LStart);
-      for LWord in FORBIDDEN do
+      for LWord in FORBIDDEN_COMMON do
       begin
         if LToken = LWord then
         begin
           AKeyword := LWord;
           Exit(True);
+        end;
+      end;
+      if ADriver = dbdMySQL then
+      begin
+        for LWord in FORBIDDEN_MYSQL do
+        begin
+          if LToken = LWord then
+          begin
+            AKeyword := LWord;
+            Exit(True);
+          end;
+        end;
+      end
+      else if ADriver = dbdPostgreSQL then
+      begin
+        for LWord in FORBIDDEN_PG do
+        begin
+          if LToken = LWord then
+          begin
+            AKeyword := LWord;
+            Exit(True);
+          end;
+        end;
+        for LWord in FORBIDDEN_PG_EXTRA do
+        begin
+          if LToken = LWord then
+          begin
+            AKeyword := LWord;
+            Exit(True);
+          end;
         end;
       end;
     end
@@ -1657,12 +3174,160 @@ begin
   end;
 end;
 
-class procedure TTokensTokenFirebirdAIAgent.ValidateReadOnlySQL(const ASQL: string;
+class procedure TTokensTokenFirebirdAIAgent.ValidateMySQLSyntax(const ACleanSQL: string;
+  AEngineMajor, AEngineMinor: Integer; AIsMariaDB: Boolean; const AEngineVersion: string);
+var
+  LUpper, LToken, LPrevToken, LVerDisplay: string;
+  I, LLen, LStart: Integer;
+  LHasWinFuncs: Boolean;
+begin
+  if AEngineVersion.Trim <> '' then
+  begin
+    if ContainsText(AEngineVersion, 'MariaDB') then
+      LVerDisplay := 'MariaDB (' + AEngineVersion.Trim + ')'
+    else
+      LVerDisplay := 'MySQL ' + AEngineVersion.Trim;
+  end
+  else if AIsMariaDB then
+    LVerDisplay := 'MariaDB'
+  else
+    LVerDisplay := 'MySQL';
+
+  if AIsMariaDB then
+    LHasWinFuncs := (AEngineMajor > 10) or ((AEngineMajor = 10) and (AEngineMinor >= 2))
+  else
+    LHasWinFuncs := (AEngineMajor = 0) or (AEngineMajor >= 8);
+
+  LUpper := ACleanSQL.ToUpper;
+  LLen := LUpper.Length;
+  LPrevToken := '';
+  I := 1;
+  while I <= LLen do
+  begin
+    if LUpper[I].IsLetter or (LUpper[I] = '_') or (LUpper[I] = '$') then
+    begin
+      LStart := I;
+      while (I <= LLen) and (LUpper[I].IsLetterOrDigit or (LUpper[I] = '_') or (LUpper[I] = '$')) do
+        Inc(I);
+      LToken := LUpper.Substring(LStart - 1, I - LStart);
+
+      if (LPrevToken = 'SELECT') and ((LToken = 'FIRST') or (LToken = 'TOP') or (LToken = 'SKIP')) then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "SELECT %s" não existe no MySQL. Use "LIMIT N [OFFSET M]" ao final da query.',
+          [LVerDisplay, LToken]);
+
+      if LToken = 'CONTAINING' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "CONTAINING" é exclusivo do Firebird. No MySQL use "campo LIKE ''%%termo%%''".',
+          [LVerDisplay]);
+
+      if LToken = 'ILIKE' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "ILIKE" não existe no MySQL. Use "campo LIKE ''%%termo%%''".',
+          [LVerDisplay]);
+
+      if LToken = 'STRING_AGG' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "STRING_AGG" não existe no MySQL. Use "GROUP_CONCAT(campo SEPARATOR '', '')".',
+          [LVerDisplay]);
+
+      if LToken = 'IIF' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "IIF" não existe no MySQL. Use "IF(condicao, v_true, v_false)" ou "CASE WHEN ... END".',
+          [LVerDisplay]);
+
+      if (not LHasWinFuncs) and ((LToken = 'ROW_NUMBER') or (LToken = 'DENSE_RANK') or (LToken = 'OVER')) then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: Window Functions (OVER / ROW_NUMBER / DENSE_RANK) exigem MySQL 8.0+ ou MariaDB 10.2+. Use GROUP BY, ORDER BY + LIMIT ou subconsultas.',
+          [LVerDisplay]);
+
+      LPrevToken := LToken;
+    end
+    else
+      Inc(I);
+  end;
+end;
+
+class procedure TTokensTokenFirebirdAIAgent.ValidatePostgreSQLSyntax(const ACleanSQL: string;
   AEngineMajor: Integer; const AEngineVersion: string);
+var
+  LUpper, LToken, LPrevToken, LVerDisplay: string;
+  I, LLen, LStart: Integer;
+begin
+  if AEngineVersion.Trim <> '' then
+    LVerDisplay := 'PostgreSQL ' + AEngineVersion.Trim
+  else if AEngineMajor > 0 then
+    LVerDisplay := Format('PostgreSQL %d', [AEngineMajor])
+  else
+    LVerDisplay := 'PostgreSQL';
+
+  if Pos('`', ACleanSQL) > 0 then
+    raise ETokensTokenFirebirdAIException.CreateFmt(
+      'Sintaxe incompatível com %s: crases (`identificador`) são exclusivas do MySQL. No PostgreSQL use identificadores sem aspas ou com aspas duplas ("Identificador").',
+      [LVerDisplay]);
+
+  LUpper := ACleanSQL.ToUpper;
+  LLen := LUpper.Length;
+  LPrevToken := '';
+  I := 1;
+  while I <= LLen do
+  begin
+    if LUpper[I].IsLetter or (LUpper[I] = '_') or (LUpper[I] = '$') then
+    begin
+      LStart := I;
+      while (I <= LLen) and (LUpper[I].IsLetterOrDigit or (LUpper[I] = '_') or (LUpper[I] = '$')) do
+        Inc(I);
+      LToken := LUpper.Substring(LStart - 1, I - LStart);
+
+      if (LPrevToken = 'SELECT') and ((LToken = 'FIRST') or (LToken = 'TOP') or (LToken = 'SKIP')) then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "SELECT %s" não existe no PostgreSQL. Use "LIMIT N [OFFSET M]" ao final da query.',
+          [LVerDisplay, LToken]);
+
+      if LToken = 'CONTAINING' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "CONTAINING" é exclusivo do Firebird. No PostgreSQL use "campo ILIKE ''%%termo%%''".',
+          [LVerDisplay]);
+
+      if (LToken = 'IFNULL') or (LToken = 'ISNULL') or (LToken = 'NVL') then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "%s" não existe no PostgreSQL. Use COALESCE(campo, valor_padrao).',
+          [LVerDisplay, LToken]);
+
+      if LToken = 'GROUP_CONCAT' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "GROUP_CONCAT" não existe no PostgreSQL. Use STRING_AGG(campo::text, '', '').',
+          [LVerDisplay]);
+
+      if LToken = 'IIF' then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "IIF" não existe no PostgreSQL. Use "CASE WHEN condicao THEN v_true ELSE v_false END".',
+          [LVerDisplay]);
+
+      if (LToken = 'DATEADD') or (LToken = 'DATEDIFF') or (LToken = 'DATE_SUB') or
+         (LToken = 'DATE_FORMAT') or (LToken = 'CURDATE') or (LToken = 'GETDATE') then
+        raise ETokensTokenFirebirdAIException.CreateFmt(
+          'Sintaxe incompatível com %s: "%s" não existe no PostgreSQL. Use CURRENT_DATE, INTERVAL (ex: CURRENT_DATE - INTERVAL ''30 days''), DATE_TRUNC, EXTRACT ou TO_CHAR.',
+          [LVerDisplay, LToken]);
+
+      LPrevToken := LToken;
+    end
+    else
+      Inc(I);
+  end;
+end;
+
+class procedure TTokensTokenFirebirdAIAgent.ValidateReadOnlySQL(const ASQL: string;
+  AEngineMajor: Integer; const AEngineVersion: string; ADriver: TTokensTokenDbDriver;
+  AEngineMinor: Integer; AIsMariaDB: Boolean);
 var
   LClean, LTrimmedUpper, LForbiddenWord: string;
   LSemiPos: Integer;
 begin
+  if (ADriver = dbdPostgreSQL) and (Pos('`', StripCommentsAndStrings(ASQL, True)) > 0) then
+    raise ETokensTokenFirebirdAIException.Create(
+      'Sintaxe incompatível com PostgreSQL: crases (`identificador`) não são aceitas pelo PostgreSQL. Use identificadores sem aspas ou entre aspas duplas ("Identificador").');
+
   LClean := StripCommentsAndStrings(ASQL, False).Trim;
   if LClean = '' then
     raise ETokensTokenFirebirdAIException.Create('Consulta SQL vazia.');
@@ -1683,11 +3348,16 @@ begin
           LTrimmedUpper.StartsWith('WITH ')) then
     raise ETokensTokenFirebirdAIException.Create('Apenas instruções SELECT (ou WITH ... SELECT) são permitidas.');
 
-  if ContainsForbiddenKeyword(LClean, LForbiddenWord) then
+  if ContainsForbiddenKeyword(LClean, LForbiddenWord, ADriver) then
     raise ETokensTokenFirebirdAIException.CreateFmt(
       'Comando bloqueado por segurança: palavra-chave "%s" não permitida.', [LForbiddenWord]);
 
-  ValidateFirebirdSyntax(LClean, AEngineMajor, AEngineVersion);
+  if ADriver = dbdPostgreSQL then
+    ValidatePostgreSQLSyntax(LClean, AEngineMajor, AEngineVersion)
+  else if ADriver = dbdMySQL then
+    ValidateMySQLSyntax(LClean, AEngineMajor, AEngineMinor, AIsMariaDB, AEngineVersion)
+  else
+    ValidateFirebirdSyntax(LClean, AEngineMajor, AEngineVersion);
 end;
 
 procedure TTokensTokenFirebirdAIAgent.ValidateTablesWereInspected(const ASQL: string);
@@ -1767,6 +3437,21 @@ begin
         end
         else if LExpectTable then
         begin
+          // Suporta nomes qualificados por schema no PostgreSQL (ex: vendas.pedidos)
+          while (I <= LLen) and (LCleanUpper[I] = '.') do
+          begin
+            Inc(I);
+            while (I <= LLen) and LCleanUpper[I].IsWhiteSpace do
+              Inc(I);
+            if (I <= LLen) and (LCleanUpper[I].IsLetter or (LCleanUpper[I] = '_') or (LCleanUpper[I] = '$')) then
+            begin
+              LStart := I;
+              while (I <= LLen) and (LCleanUpper[I].IsLetterOrDigit or (LCleanUpper[I] = '_') or (LCleanUpper[I] = '$')) do
+                Inc(I);
+              LToken := LToken + '.' + LCleanUpper.Substring(LStart - 1, I - LStart);
+            end;
+          end;
+
           if (LCteNames.IndexOf(LToken) < 0) and
              IsKnownSchemaObject(LToken) and
              (FInspectedTables.IndexOf(LToken) < 0) then
@@ -1793,7 +3478,7 @@ begin
       raise ETokensTokenFirebirdAIException.CreateFmt(
         'REGRA OBRIGATÓRIA VIOLADA: Você tentou consultar objeto(s) sem ler a estrutura/parâmetros antes (%s). ' +
         'Chame obrigatoriamente "%s" passando [%s] antes de chamar "%s".',
-        [LMissingTables.CommaText, TOOL_ESTRUTURA_TABS, LMissingTables.CommaText, TOOL_EXECUTAR_SELECT]);
+        [LMissingTables.CommaText, TOOL_ESTRUTURA_TABS, LMissingTables.CommaText, GetSelectToolName]);
   finally
     LCteNames.Free;
     LMissingTables.Free;
@@ -1827,9 +3512,13 @@ begin
   end;
 
   if Assigned(AOnStepLog) then
-    AOnStepLog('Localizando tabelas, views e procedures no banco...');
+    AOnStepLog('Localizando tabelas, views e rotinas no banco...');
 
   LoadTableCacheIfNeeded;
+  if FConfig.Driver = dbdPostgreSQL then
+    Exit(ToolBuscarTabelasOuColunasPostgreSQL(LTermo));
+  if FConfig.Driver = dbdMySQL then
+    Exit(ToolBuscarTabelasOuColunasMySQL(LTermo));
 
   LRespObj := TJSONObject.Create;
   LAddedProcs := TStringList.Create;
@@ -1942,6 +3631,205 @@ begin
   end;
 end;
 
+function TTokensTokenFirebirdAIAgent.ToolBuscarTabelasOuColunasMySQL(const ATermo: string): string;
+var
+  LRespObj, LMatchObj: TJSONObject;
+  LTablesArr, LViewsArr, LProcsArr, LColsArr: TJSONArray;
+  LQry: TFDQuery;
+  LTbl, LCol, LObjKind, LLikeParam: string;
+  LAddedProcs: TStringList;
+begin
+  LRespObj := TJSONObject.Create;
+  LAddedProcs := TStringList.Create;
+  try
+    LAddedProcs.CaseSensitive := False;
+    LRespObj.AddPair('ok', TJSONBool.Create(True));
+
+    LTablesArr := TJSONArray.Create;
+    LRespObj.AddPair('tabelas_encontradas', LTablesArr);
+    for LTbl in FCachedTableNames do
+    begin
+      if (ATermo = '') or ContainsText(LTbl, ATermo) then
+      begin
+        LTablesArr.Add(LTbl);
+        if LTablesArr.Count >= 100 then
+          Break;
+      end;
+    end;
+
+    LViewsArr := TJSONArray.Create;
+    LRespObj.AddPair('views_encontradas', LViewsArr);
+    for LTbl in FCachedViewNames do
+    begin
+      if (ATermo = '') or ContainsText(LTbl, ATermo) then
+        LViewsArr.Add(LTbl);
+    end;
+
+    LProcsArr := TJSONArray.Create;
+    LRespObj.AddPair('rotinas_encontradas', LProcsArr);
+    for LTbl in FCachedAllProcs do
+    begin
+      if (ATermo = '') or ContainsText(LTbl, ATermo) then
+      begin
+        LProcsArr.Add(LTbl);
+        LAddedProcs.Add(LTbl);
+      end;
+    end;
+
+    if ATermo <> '' then
+    begin
+      LLikeParam := '%' + ATermo.ToLower + '%';
+      LColsArr := TJSONArray.Create;
+      LRespObj.AddPair('colunas_encontradas', LColsArr);
+
+      LQry := TFDQuery.Create(nil);
+      try
+        LQry.Connection := FConnection;
+        LQry.SQL.Text :=
+          'SELECT C.TABLE_NAME AS OBJETO, ' +
+          '       C.COLUMN_NAME AS COLUNA, ' +
+          '       CASE WHEN T.TABLE_TYPE LIKE ''%VIEW%'' THEN ''VIEW'' ELSE ''TABELA'' END AS TIPO_OBJ ' +
+          'FROM INFORMATION_SCHEMA.COLUMNS C ' +
+          'JOIN INFORMATION_SCHEMA.TABLES T ' +
+          '  ON T.TABLE_SCHEMA = C.TABLE_SCHEMA AND T.TABLE_NAME = C.TABLE_NAME ' +
+          'WHERE C.TABLE_SCHEMA = DATABASE() ' +
+          '  AND (LOWER(C.COLUMN_NAME) LIKE :TERMO OR LOWER(COALESCE(C.COLUMN_COMMENT, '''')) LIKE :TERMO) ' +
+          'ORDER BY C.TABLE_NAME, C.ORDINAL_POSITION ' +
+          'LIMIT 80';
+        LQry.ParamByName('TERMO').AsString := LLikeParam;
+        LQry.Open;
+        while not LQry.Eof do
+        begin
+          LTbl := LQry.FieldByName('OBJETO').AsString.Trim;
+          LCol := LQry.FieldByName('COLUNA').AsString.Trim;
+          LObjKind := LQry.FieldByName('TIPO_OBJ').AsString.Trim;
+          if IsTableAllowed(LTbl) then
+          begin
+            LMatchObj := TJSONObject.Create;
+            LMatchObj.AddPair('objeto', LTbl);
+            LMatchObj.AddPair('tipo', LObjKind);
+            LMatchObj.AddPair('coluna', LCol);
+            LColsArr.AddElement(LMatchObj);
+          end;
+          LQry.Next;
+        end;
+      finally
+        LQry.Free;
+      end;
+    end;
+
+    Result := LRespObj.ToJSON;
+  finally
+    LAddedProcs.Free;
+    LRespObj.Free;
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.ToolBuscarTabelasOuColunasPostgreSQL(const ATermo: string): string;
+var
+  LRespObj, LMatchObj: TJSONObject;
+  LTablesArr, LViewsArr, LProcsArr, LColsArr: TJSONArray;
+  LQry: TFDQuery;
+  LTbl, LSchemaName, LFullName, LCol, LObjKind, LLikeParam: string;
+  LAddedProcs: TStringList;
+begin
+  LRespObj := TJSONObject.Create;
+  LAddedProcs := TStringList.Create;
+  try
+    LAddedProcs.CaseSensitive := False;
+    LRespObj.AddPair('ok', TJSONBool.Create(True));
+
+    LTablesArr := TJSONArray.Create;
+    LRespObj.AddPair('tabelas_encontradas', LTablesArr);
+    for LTbl in FCachedTableNames do
+    begin
+      if (ATermo = '') or ContainsText(LTbl, ATermo) then
+      begin
+        LTablesArr.Add(LTbl);
+        if LTablesArr.Count >= 100 then
+          Break;
+      end;
+    end;
+
+    LViewsArr := TJSONArray.Create;
+    LRespObj.AddPair('views_encontradas', LViewsArr);
+    for LTbl in FCachedViewNames do
+    begin
+      if (ATermo = '') or ContainsText(LTbl, ATermo) then
+        LViewsArr.Add(LTbl);
+    end;
+
+    LProcsArr := TJSONArray.Create;
+    LRespObj.AddPair('rotinas_encontradas', LProcsArr);
+    for LTbl in FCachedAllProcs do
+    begin
+      if (ATermo = '') or ContainsText(LTbl, ATermo) then
+      begin
+        LProcsArr.Add(LTbl);
+        LAddedProcs.Add(LTbl);
+      end;
+    end;
+
+    if ATermo <> '' then
+    begin
+      LLikeParam := '%' + ATermo.ToLower + '%';
+      LColsArr := TJSONArray.Create;
+      LRespObj.AddPair('colunas_encontradas', LColsArr);
+
+      LQry := TFDQuery.Create(nil);
+      try
+        LQry.Connection := FConnection;
+        LQry.SQL.Text :=
+          'SELECT n.nspname AS SCHEMA_NOME, ' +
+          '       c.relname AS OBJETO, ' +
+          '       a.attname AS COLUNA, ' +
+          '       CASE WHEN c.relkind IN (''v'', ''m'') THEN ''VIEW'' ELSE ''TABELA'' END AS TIPO_OBJ ' +
+          'FROM pg_catalog.pg_attribute a ' +
+          'JOIN pg_catalog.pg_class c ON c.oid = a.attrelid ' +
+          'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' +
+          'LEFT JOIN pg_catalog.pg_description d ON d.objoid = a.attrelid AND d.objsubid = a.attnum ' +
+          'WHERE a.attnum > 0 ' +
+          '  AND NOT a.attisdropped ' +
+          '  AND c.relkind IN (''r'', ''p'', ''f'', ''v'', ''m'') ' +
+          '  AND n.nspname NOT IN (''pg_catalog'', ''information_schema'') ' +
+          '  AND n.nspname NOT LIKE ''pg_toast%'' ' +
+          '  AND (LOWER(a.attname) LIKE :TERMO OR LOWER(COALESCE(d.description, '''')) LIKE :TERMO) ' +
+          'ORDER BY CASE WHEN n.nspname = ''public'' THEN 0 ELSE 1 END, n.nspname, c.relname, a.attnum ' +
+          'LIMIT 80';
+        LQry.ParamByName('TERMO').AsString := LLikeParam;
+        LQry.Open;
+        while not LQry.Eof do
+        begin
+          LSchemaName := LQry.FieldByName('SCHEMA_NOME').AsString.Trim;
+          LTbl := LQry.FieldByName('OBJETO').AsString.Trim;
+          if SameText(LSchemaName, 'public') then
+            LFullName := LTbl
+          else
+            LFullName := LSchemaName + '.' + LTbl;
+          LCol := LQry.FieldByName('COLUNA').AsString.Trim;
+          LObjKind := LQry.FieldByName('TIPO_OBJ').AsString.Trim;
+          if IsTableAllowed(LFullName) or IsTableAllowed(LTbl) then
+          begin
+            LMatchObj := TJSONObject.Create;
+            LMatchObj.AddPair('objeto', LFullName);
+            LMatchObj.AddPair('tipo', LObjKind);
+            LMatchObj.AddPair('coluna', LCol);
+            LColsArr.AddElement(LMatchObj);
+          end;
+          LQry.Next;
+        end;
+      finally
+        LQry.Free;
+      end;
+    end;
+
+    Result := LRespObj.ToJSON;
+  finally
+    LAddedProcs.Free;
+    LRespObj.Free;
+  end;
+end;
+
 function TTokensTokenFirebirdAIAgent.ToolObterEstruturaTabelas(const AArgsJSON: string;
   const AOnStepLog: TTokensTokenFBAgentLogProc): string;
 var
@@ -1982,9 +3870,13 @@ begin
       Exit('{"ok":false,"erro":"Nenhum objeto informado no parâmetro tabelas."}');
 
     if Assigned(AOnStepLog) then
-      AOnStepLog('Analisando estrutura de tabelas, views e procedures...');
+      AOnStepLog('Analisando estrutura de tabelas, views e rotinas...');
 
     LoadTableCacheIfNeeded;
+    if FConfig.Driver = dbdPostgreSQL then
+      Exit(ToolObterEstruturaTabelasPostgreSQL(LTableList));
+    if FConfig.Driver = dbdMySQL then
+      Exit(ToolObterEstruturaTabelasMySQL(LTableList));
 
     LRespObj := TJSONObject.Create;
     LQryRelMeta := TFDQuery.Create(nil);
@@ -2288,6 +4180,666 @@ begin
   end;
 end;
 
+function TTokensTokenFirebirdAIAgent.ToolObterEstruturaTabelasMySQL(ATableList: TStringList): string;
+var
+  I, LMatchIdx: Integer;
+  LReqName, LActualName, LTblType, LColName, LColType, LColKey, LColLine, LDesc, LExtra, LSourceSQL: string;
+  LPkListText, LCompactColsText, LRoutineType: string;
+  LIsView: Boolean;
+  LRespObj, LTblObj: TJSONObject;
+  LResultArr, LColsArr, LPkArr, LFkArr: TJSONArray;
+  LQryRelMeta, LQryCols, LQryViewDef, LQryFK, LQryCount, LQryRoutine: TFDQuery;
+begin
+  LRespObj := TJSONObject.Create;
+  LQryRelMeta := TFDQuery.Create(nil);
+  LQryCols := TFDQuery.Create(nil);
+  LQryViewDef := TFDQuery.Create(nil);
+  LQryFK := TFDQuery.Create(nil);
+  LQryCount := TFDQuery.Create(nil);
+  LQryRoutine := TFDQuery.Create(nil);
+  try
+    LQryRelMeta.Connection := FConnection;
+    LQryCols.Connection := FConnection;
+    LQryViewDef.Connection := FConnection;
+    LQryFK.Connection := FConnection;
+    LQryCount.Connection := FConnection;
+    LQryRoutine.Connection := FConnection;
+
+    LQryRelMeta.SQL.Text :=
+      'SELECT TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, '''') AS COMENTARIO ' +
+      'FROM INFORMATION_SCHEMA.TABLES ' +
+      'WHERE TABLE_SCHEMA = DATABASE() ' +
+      '  AND LOWER(TABLE_NAME) = LOWER(:TABELA) ' +
+      'LIMIT 1';
+
+    LQryCols.SQL.Text :=
+      'SELECT COLUMN_NAME AS COLUNA, ' +
+      '       COLUMN_TYPE AS TIPO_COMPLETO, ' +
+      '       IS_NULLABLE AS NULAVEL, ' +
+      '       COALESCE(COLUMN_KEY, '''') AS CHAVE, ' +
+      '       COALESCE(EXTRA, '''') AS EXTRA_INFO, ' +
+      '       COALESCE(COLUMN_COMMENT, '''') AS DESCRICAO ' +
+      'FROM INFORMATION_SCHEMA.COLUMNS ' +
+      'WHERE TABLE_SCHEMA = DATABASE() ' +
+      '  AND TABLE_NAME = :TABELA ' +
+      'ORDER BY ORDINAL_POSITION';
+
+    LQryViewDef.SQL.Text :=
+      'SELECT COALESCE(VIEW_DEFINITION, '''') AS FONTE ' +
+      'FROM INFORMATION_SCHEMA.VIEWS ' +
+      'WHERE TABLE_SCHEMA = DATABASE() ' +
+      '  AND TABLE_NAME = :TABELA';
+
+    LQryFK.SQL.Text :=
+      'SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME ' +
+      'FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE ' +
+      'WHERE TABLE_SCHEMA = DATABASE() ' +
+      '  AND TABLE_NAME = :TABELA ' +
+      '  AND REFERENCED_TABLE_NAME IS NOT NULL ' +
+      'ORDER BY ORDINAL_POSITION';
+
+    LQryRoutine.SQL.Text :=
+      'SELECT ROUTINE_NAME, ROUTINE_TYPE, COALESCE(DTD_IDENTIFIER, '''') AS RETORNO, ' +
+      '       COALESCE(ROUTINE_DEFINITION, '''') AS FONTE ' +
+      'FROM INFORMATION_SCHEMA.ROUTINES ' +
+      'WHERE ROUTINE_SCHEMA = DATABASE() ' +
+      '  AND LOWER(ROUTINE_NAME) = LOWER(:ROTINA) ' +
+      'LIMIT 1';
+
+    LRespObj.AddPair('ok', TJSONBool.Create(True));
+    LResultArr := TJSONArray.Create;
+    LRespObj.AddPair('objetos', LResultArr);
+
+    for I := 0 to Min(ATableList.Count - 1, 15) do
+    begin
+      LReqName := ATableList[I].Trim;
+      if LReqName = '' then
+        Continue;
+
+      // Preserva grafia exata do cache caso exista (importante para MySQL em Linux case-sensitive)
+      LActualName := LReqName;
+      LMatchIdx := FCachedTableNames.IndexOf(LReqName);
+      if LMatchIdx >= 0 then
+        LActualName := FCachedTableNames[LMatchIdx]
+      else
+      begin
+        LMatchIdx := FCachedViewNames.IndexOf(LReqName);
+        if LMatchIdx >= 0 then
+          LActualName := FCachedViewNames[LMatchIdx]
+        else
+        begin
+          LMatchIdx := FCachedAllProcs.IndexOf(LReqName);
+          if LMatchIdx >= 0 then
+            LActualName := FCachedAllProcs[LMatchIdx];
+        end;
+      end;
+
+      LTblObj := TJSONObject.Create;
+      LResultArr.AddElement(LTblObj);
+      LTblObj.AddPair('objeto', LActualName);
+
+      if not IsTableAllowed(LActualName) then
+      begin
+        LTblObj.AddPair('erro', 'Acesso a este objeto não permitido.');
+        Continue;
+      end;
+
+      LQryRelMeta.Close;
+      LQryRelMeta.ParamByName('TABELA').AsString := LActualName;
+      LQryRelMeta.Open;
+
+      if not LQryRelMeta.Eof then
+      begin
+        LActualName := LQryRelMeta.FieldByName('TABLE_NAME').AsString.Trim;
+        LTblType := LQryRelMeta.FieldByName('TABLE_TYPE').AsString.Trim.ToUpper;
+        LIsView := ContainsText(LTblType, 'VIEW');
+
+        LTblObj.RemovePair('objeto').Free;
+        LTblObj.AddPair('objeto', LActualName);
+        LTblObj.AddPair('existe', TJSONBool.Create(True));
+        LTblObj.AddPair('tipo_objeto', IfThen(LIsView, 'VIEW', 'TABELA'));
+        if LQryRelMeta.FieldByName('COMENTARIO').AsString.Trim <> '' then
+          LTblObj.AddPair('comentario', LQryRelMeta.FieldByName('COMENTARIO').AsString.Trim);
+
+        if FInspectedTables.IndexOf(LActualName) < 0 then
+          FInspectedTables.Add(LActualName.ToUpper);
+
+        LPkListText := '';
+        LPkArr := TJSONArray.Create;
+        LColsArr := TJSONArray.Create;
+
+        LQryCols.Close;
+        LQryCols.ParamByName('TABELA').AsString := LActualName;
+        LQryCols.Open;
+
+        LCompactColsText := '';
+        while not LQryCols.Eof do
+        begin
+          LColName := LQryCols.FieldByName('COLUNA').AsString.Trim;
+          LColType := LQryCols.FieldByName('TIPO_COMPLETO').AsString.Trim.ToUpper;
+          LColKey := LQryCols.FieldByName('CHAVE').AsString.Trim.ToUpper;
+          LExtra := LQryCols.FieldByName('EXTRA_INFO').AsString.Trim.ToUpper;
+
+          if LColKey = 'PRI' then
+          begin
+            LPkArr.Add(LColName);
+            if LPkListText <> '' then
+              LPkListText := LPkListText + ', ';
+            LPkListText := LPkListText + LColName;
+          end;
+
+          LColLine := LColName + ' ' + LColType;
+          if LCompactColsText <> '' then
+            LCompactColsText := LCompactColsText + ', ';
+          if LCompactColsText.Length < 2600 then
+            LCompactColsText := LCompactColsText + LColLine
+          else
+            LCompactColsText := LCompactColsText + LColName;
+
+          if SameText(LQryCols.FieldByName('NULAVEL').AsString.Trim, 'NO') then
+            LColLine := LColLine + ' NOT NULL';
+          if ContainsText(LExtra, 'AUTO_INCREMENT') then
+            LColLine := LColLine + ' AUTO_INCREMENT';
+
+          LDesc := LQryCols.FieldByName('DESCRICAO').AsString.Trim;
+          if LDesc <> '' then
+            LColLine := LColLine + ' -- ' + LDesc;
+
+          LColsArr.Add(LColLine);
+          LQryCols.Next;
+        end;
+
+        if not LIsView then
+        begin
+          LTblObj.AddPair('chave_primaria', LPkArr);
+          try
+            LQryFK.Close;
+            LQryFK.ParamByName('TABELA').AsString := LActualName;
+            LQryFK.Open;
+            if not LQryFK.Eof then
+            begin
+              LFkArr := TJSONArray.Create;
+              LTblObj.AddPair('chaves_estrangeiras', LFkArr);
+              while not LQryFK.Eof do
+              begin
+                LFkArr.Add(Format('%s -> %s.%s',
+                  [LQryFK.FieldByName('COLUMN_NAME').AsString.Trim,
+                   LQryFK.FieldByName('REFERENCED_TABLE_NAME').AsString.Trim,
+                   LQryFK.FieldByName('REFERENCED_COLUMN_NAME').AsString.Trim]));
+                LQryFK.Next;
+              end;
+            end;
+          except
+          end;
+        end
+        else
+        begin
+          LPkArr.Free;
+          try
+            LQryViewDef.Close;
+            LQryViewDef.ParamByName('TABELA').AsString := LActualName;
+            LQryViewDef.Open;
+            if not LQryViewDef.Eof then
+            begin
+              LSourceSQL := LQryViewDef.FieldByName('FONTE').AsString.Trim;
+              if LSourceSQL <> '' then
+              begin
+                if LSourceSQL.Length > 4500 then
+                  LSourceSQL := LSourceSQL.Substring(0, 4500) + '...';
+                LTblObj.AddPair('fonte_sql', LSourceSQL);
+              end;
+            end;
+          except
+          end;
+        end;
+
+        try
+          LQryCount.Close;
+          LQryCount.SQL.Text := Format('SELECT COUNT(*) AS TOTAL FROM `%s`',
+            [StringReplace(LActualName, '`', '', [rfReplaceAll])]);
+          LQryCount.Open;
+          LTblObj.AddPair('total_registros', TJSONNumber.Create(LQryCount.FieldByName('TOTAL').AsLargeInt));
+        except
+        end;
+
+        LTblObj.AddPair('colunas', LColsArr);
+
+        UpsertSessionCachedSchema(
+          LActualName,
+          IfThen(LIsView, 'VIEW', 'TABELA'),
+          Format('[%s] %s%s -> Colunas: %s',
+            [IfThen(LIsView, 'VIEW', 'TABELA'),
+             LActualName,
+             IfThen(LPkListText <> '', ' (PK: ' + LPkListText + ')', ''),
+             LCompactColsText])
+        );
+        Continue;
+      end;
+
+      // Verifica se é FUNCTION ou PROCEDURE em INFORMATION_SCHEMA.ROUTINES
+      try
+        LQryRoutine.Close;
+        LQryRoutine.ParamByName('ROTINA').AsString := LActualName;
+        LQryRoutine.Open;
+        if not LQryRoutine.Eof then
+        begin
+          LActualName := LQryRoutine.FieldByName('ROUTINE_NAME').AsString.Trim;
+          LRoutineType := LQryRoutine.FieldByName('ROUTINE_TYPE').AsString.Trim.ToUpper;
+          LTblObj.RemovePair('objeto').Free;
+          LTblObj.AddPair('objeto', LActualName);
+          LTblObj.AddPair('existe', TJSONBool.Create(True));
+          LTblObj.AddPair('tipo_objeto', LRoutineType);
+          LTblObj.AddPair('selecionavel_no_from', TJSONBool.Create(False));
+          if LQryRoutine.FieldByName('RETORNO').AsString.Trim <> '' then
+            LTblObj.AddPair('tipo_retorno', LQryRoutine.FieldByName('RETORNO').AsString.Trim);
+          LSourceSQL := LQryRoutine.FieldByName('FONTE').AsString.Trim;
+          if LSourceSQL <> '' then
+          begin
+            if LSourceSQL.Length > 4500 then
+              LSourceSQL := LSourceSQL.Substring(0, 4500) + '...';
+            LTblObj.AddPair('fonte_sql', LSourceSQL);
+          end;
+          if FInspectedTables.IndexOf(LActualName) < 0 then
+            FInspectedTables.Add(LActualName.ToUpper);
+          UpsertSessionCachedSchema(
+            LActualName,
+            LRoutineType,
+            Format('[%s] %s', [LRoutineType, LActualName])
+          );
+          Continue;
+        end;
+      except
+      end;
+
+      LTblObj.AddPair('existe', TJSONBool.Create(False));
+    end;
+
+    Result := LRespObj.ToJSON;
+  finally
+    LQryRoutine.Free;
+    LQryCount.Free;
+    LQryFK.Free;
+    LQryViewDef.Free;
+    LQryCols.Free;
+    LQryRelMeta.Free;
+    LRespObj.Free;
+  end;
+end;
+
+function TTokensTokenFirebirdAIAgent.ToolObterEstruturaTabelasPostgreSQL(ATableList: TStringList): string;
+
+  function QuotePgIdent(const AIdent: string): string;
+  begin
+    Result := '"' + StringReplace(AIdent, '"', '""', [rfReplaceAll]) + '"';
+  end;
+
+var
+  I, LMatchIdx, LDotPos: Integer;
+  LReqName, LActualFull, LReqSchema, LReqObj, LSchemaName, LActualObj, LRelKind: string;
+  LColName, LColType, LColLine, LDesc, LSourceSQL, LPkListText, LCompactColsText: string;
+  LFkSchema, LFkTable, LFkFull, LRoutineArgs, LRoutineRet: string;
+  LRelOid: Int64;
+  LIsView, LIsMatView, LRetSet: Boolean;
+  LRespObj, LTblObj: TJSONObject;
+  LResultArr, LColsArr, LPkArr, LFkArr: TJSONArray;
+  LQryRelMeta, LQryCols, LQryPK, LQryFK, LQryViewDef, LQryCount, LQryRoutine: TFDQuery;
+begin
+  LRespObj := TJSONObject.Create;
+  LQryRelMeta := TFDQuery.Create(nil);
+  LQryCols := TFDQuery.Create(nil);
+  LQryPK := TFDQuery.Create(nil);
+  LQryFK := TFDQuery.Create(nil);
+  LQryViewDef := TFDQuery.Create(nil);
+  LQryCount := TFDQuery.Create(nil);
+  LQryRoutine := TFDQuery.Create(nil);
+  try
+    LQryRelMeta.Connection := FConnection;
+    LQryCols.Connection := FConnection;
+    LQryPK.Connection := FConnection;
+    LQryFK.Connection := FConnection;
+    LQryViewDef.Connection := FConnection;
+    LQryCount.Connection := FConnection;
+    LQryRoutine.Connection := FConnection;
+
+    LQryRelMeta.SQL.Text :=
+      'SELECT c.oid::bigint AS REL_OID, ' +
+      '       n.nspname AS SCHEMA_NOME, ' +
+      '       c.relname AS OBJ_NOME, ' +
+      '       c.relkind::text AS TIPO_KIND, ' +
+      '       COALESCE(obj_description(c.oid, ''pg_class''), '''') AS COMENTARIO ' +
+      'FROM pg_catalog.pg_class c ' +
+      'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' +
+      'WHERE c.relkind IN (''r'', ''p'', ''f'', ''v'', ''m'') ' +
+      '  AND n.nspname NOT IN (''pg_catalog'', ''information_schema'') ' +
+      '  AND n.nspname NOT LIKE ''pg_toast%'' ' +
+      '  AND LOWER(c.relname) = LOWER(:OBJETO) ' +
+      '  AND (:SCHEMA_FILTRO = '''' OR LOWER(n.nspname) = LOWER(:SCHEMA_FILTRO)) ' +
+      'ORDER BY CASE WHEN n.nspname = ''public'' THEN 0 ELSE 1 END, n.nspname ' +
+      'LIMIT 1';
+
+    LQryCols.SQL.Text :=
+      'SELECT a.attname AS COLUNA, ' +
+      '       pg_catalog.format_type(a.atttypid, a.atttypmod) AS TIPO_COMPLETO, ' +
+      '       a.attnotnull AS NOT_NULL, ' +
+      '       COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), '''') AS DESCRICAO ' +
+      'FROM pg_catalog.pg_attribute a ' +
+      'WHERE a.attrelid = :REL_OID ' +
+      '  AND a.attnum > 0 ' +
+      '  AND NOT a.attisdropped ' +
+      'ORDER BY a.attnum';
+
+    LQryPK.SQL.Text :=
+      'SELECT a.attname AS COLUNA_PK ' +
+      'FROM pg_catalog.pg_index ix ' +
+      'JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = ANY(ix.indkey) ' +
+      'WHERE ix.indrelid = :REL_OID ' +
+      '  AND ix.indisprimary ' +
+      'ORDER BY array_position(ix.indkey, a.attnum)';
+
+    LQryFK.SQL.Text :=
+      'SELECT a_src.attname AS COL_ORIGEM, ' +
+      '       nf.nspname AS SCHEMA_DEST, ' +
+      '       cf.relname AS TAB_DEST, ' +
+      '       a_dst.attname AS COL_DEST ' +
+      'FROM pg_catalog.pg_constraint con ' +
+      'JOIN pg_catalog.pg_class cf ON cf.oid = con.confrelid ' +
+      'JOIN pg_catalog.pg_namespace nf ON nf.oid = cf.relnamespace ' +
+      'JOIN LATERAL unnest(con.conkey, con.confkey) AS u(src_att, dst_att) ON TRUE ' +
+      'JOIN pg_catalog.pg_attribute a_src ON a_src.attrelid = con.conrelid AND a_src.attnum = u.src_att ' +
+      'JOIN pg_catalog.pg_attribute a_dst ON a_dst.attrelid = con.confrelid AND a_dst.attnum = u.dst_att ' +
+      'WHERE con.conrelid = :REL_OID ' +
+      '  AND con.contype = ''f''';
+
+    LQryViewDef.SQL.Text :=
+      'SELECT COALESCE(pg_catalog.pg_get_viewdef(:REL_OID, true), '''') AS FONTE';
+
+    LQryRoutine.SQL.Text :=
+      'SELECT n.nspname AS SCHEMA_NOME, ' +
+      '       p.proname AS ROTINA_NOME, ' +
+      '       p.proretset AS RETORNA_CONJUNTO, ' +
+      '       COALESCE(pg_catalog.pg_get_function_arguments(p.oid), '''') AS ARGUMENTOS, ' +
+      '       COALESCE(pg_catalog.pg_get_function_result(p.oid), '''') AS RETORNO, ' +
+      '       COALESCE(p.prosrc, '''') AS FONTE ' +
+      'FROM pg_catalog.pg_proc p ' +
+      'JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' +
+      'WHERE n.nspname NOT IN (''pg_catalog'', ''information_schema'') ' +
+      '  AND LOWER(p.proname) = LOWER(:OBJETO) ' +
+      '  AND (:SCHEMA_FILTRO = '''' OR LOWER(n.nspname) = LOWER(:SCHEMA_FILTRO)) ' +
+      'ORDER BY CASE WHEN n.nspname = ''public'' THEN 0 ELSE 1 END, n.nspname ' +
+      'LIMIT 1';
+
+    LRespObj.AddPair('ok', TJSONBool.Create(True));
+    LResultArr := TJSONArray.Create;
+    LRespObj.AddPair('objetos', LResultArr);
+
+    for I := 0 to Min(ATableList.Count - 1, 15) do
+    begin
+      LReqName := ATableList[I].Trim;
+      if LReqName = '' then
+        Continue;
+
+      LActualFull := LReqName;
+      LMatchIdx := FCachedTableNames.IndexOf(LReqName);
+      if LMatchIdx >= 0 then
+        LActualFull := FCachedTableNames[LMatchIdx]
+      else
+      begin
+        LMatchIdx := FCachedViewNames.IndexOf(LReqName);
+        if LMatchIdx >= 0 then
+          LActualFull := FCachedViewNames[LMatchIdx]
+        else
+        begin
+          LMatchIdx := FCachedAllProcs.IndexOf(LReqName);
+          if LMatchIdx >= 0 then
+            LActualFull := FCachedAllProcs[LMatchIdx];
+        end;
+      end;
+
+      LDotPos := Pos('.', LActualFull);
+      if LDotPos > 0 then
+      begin
+        LReqSchema := Copy(LActualFull, 1, LDotPos - 1).Trim;
+        LReqObj := Copy(LActualFull, LDotPos + 1, MaxInt).Trim;
+      end
+      else
+      begin
+        LReqSchema := '';
+        LReqObj := LActualFull;
+      end;
+
+      LTblObj := TJSONObject.Create;
+      LResultArr.AddElement(LTblObj);
+      LTblObj.AddPair('objeto', LActualFull);
+
+      if not (IsTableAllowed(LActualFull) or IsTableAllowed(LReqObj)) then
+      begin
+        LTblObj.AddPair('erro', 'Acesso a este objeto não permitido.');
+        Continue;
+      end;
+
+      LQryRelMeta.Close;
+      LQryRelMeta.ParamByName('OBJETO').AsString := LReqObj;
+      LQryRelMeta.ParamByName('SCHEMA_FILTRO').AsString := LReqSchema;
+      LQryRelMeta.Open;
+
+      if not LQryRelMeta.Eof then
+      begin
+        LRelOid := LQryRelMeta.FieldByName('REL_OID').AsLargeInt;
+        LSchemaName := LQryRelMeta.FieldByName('SCHEMA_NOME').AsString.Trim;
+        LActualObj := LQryRelMeta.FieldByName('OBJ_NOME').AsString.Trim;
+        LRelKind := LQryRelMeta.FieldByName('TIPO_KIND').AsString.Trim.ToLower;
+        LIsMatView := (LRelKind = 'm');
+        LIsView := (LRelKind = 'v') or LIsMatView;
+
+        if SameText(LSchemaName, 'public') then
+          LActualFull := LActualObj
+        else
+          LActualFull := LSchemaName + '.' + LActualObj;
+
+        LTblObj.RemovePair('objeto').Free;
+        LTblObj.AddPair('objeto', LActualFull);
+        LTblObj.AddPair('schema', LSchemaName);
+        LTblObj.AddPair('existe', TJSONBool.Create(True));
+        if LIsMatView then
+          LTblObj.AddPair('tipo_objeto', 'MATERIALIZED_VIEW')
+        else if LIsView then
+          LTblObj.AddPair('tipo_objeto', 'VIEW')
+        else
+          LTblObj.AddPair('tipo_objeto', 'TABELA');
+
+        if LQryRelMeta.FieldByName('COMENTARIO').AsString.Trim <> '' then
+          LTblObj.AddPair('comentario', LQryRelMeta.FieldByName('COMENTARIO').AsString.Trim);
+
+        if FInspectedTables.IndexOf(LActualFull) < 0 then
+          FInspectedTables.Add(LActualFull.ToUpper);
+        if FInspectedTables.IndexOf(LActualObj) < 0 then
+          FInspectedTables.Add(LActualObj.ToUpper);
+
+        LPkListText := '';
+        if not LIsView then
+        begin
+          LPkArr := TJSONArray.Create;
+          LTblObj.AddPair('chave_primaria', LPkArr);
+          try
+            LQryPK.Close;
+            LQryPK.ParamByName('REL_OID').AsLargeInt := LRelOid;
+            LQryPK.Open;
+            while not LQryPK.Eof do
+            begin
+              LPkArr.Add(LQryPK.FieldByName('COLUNA_PK').AsString.Trim);
+              if LPkListText <> '' then
+                LPkListText := LPkListText + ', ';
+              LPkListText := LPkListText + LQryPK.FieldByName('COLUNA_PK').AsString.Trim;
+              LQryPK.Next;
+            end;
+          except
+          end;
+
+          try
+            LQryFK.Close;
+            LQryFK.ParamByName('REL_OID').AsLargeInt := LRelOid;
+            LQryFK.Open;
+            if not LQryFK.Eof then
+            begin
+              LFkArr := TJSONArray.Create;
+              LTblObj.AddPair('chaves_estrangeiras', LFkArr);
+              while not LQryFK.Eof do
+              begin
+                LFkSchema := LQryFK.FieldByName('SCHEMA_DEST').AsString.Trim;
+                LFkTable := LQryFK.FieldByName('TAB_DEST').AsString.Trim;
+                if SameText(LFkSchema, 'public') then
+                  LFkFull := LFkTable
+                else
+                  LFkFull := LFkSchema + '.' + LFkTable;
+                LFkArr.Add(Format('%s -> %s.%s',
+                  [LQryFK.FieldByName('COL_ORIGEM').AsString.Trim,
+                   LFkFull,
+                   LQryFK.FieldByName('COL_DEST').AsString.Trim]));
+                LQryFK.Next;
+              end;
+            end;
+          except
+          end;
+        end
+        else
+        begin
+          try
+            LQryViewDef.Close;
+            LQryViewDef.ParamByName('REL_OID').AsLargeInt := LRelOid;
+            LQryViewDef.Open;
+            if not LQryViewDef.Eof then
+            begin
+              LSourceSQL := LQryViewDef.FieldByName('FONTE').AsString.Trim;
+              if LSourceSQL <> '' then
+              begin
+                if LSourceSQL.Length > 4500 then
+                  LSourceSQL := LSourceSQL.Substring(0, 4500) + '...';
+                LTblObj.AddPair('fonte_sql', LSourceSQL);
+              end;
+            end;
+          except
+          end;
+        end;
+
+        try
+          LQryCount.Close;
+          LQryCount.SQL.Text := Format('SELECT COUNT(*) AS TOTAL FROM %s.%s',
+            [QuotePgIdent(LSchemaName), QuotePgIdent(LActualObj)]);
+          LQryCount.Open;
+          LTblObj.AddPair('total_registros', TJSONNumber.Create(LQryCount.FieldByName('TOTAL').AsLargeInt));
+        except
+        end;
+
+        LQryCols.Close;
+        LQryCols.ParamByName('REL_OID').AsLargeInt := LRelOid;
+        LQryCols.Open;
+
+        LColsArr := TJSONArray.Create;
+        LTblObj.AddPair('colunas', LColsArr);
+        LCompactColsText := '';
+        while not LQryCols.Eof do
+        begin
+          LColName := LQryCols.FieldByName('COLUNA').AsString.Trim;
+          LColType := LQryCols.FieldByName('TIPO_COMPLETO').AsString.Trim.ToUpper;
+
+          LColLine := LColName + ' ' + LColType;
+          if LCompactColsText <> '' then
+            LCompactColsText := LCompactColsText + ', ';
+          if LCompactColsText.Length < 2600 then
+            LCompactColsText := LCompactColsText + LColLine
+          else
+            LCompactColsText := LCompactColsText + LColName;
+
+          if LQryCols.FieldByName('NOT_NULL').AsBoolean then
+            LColLine := LColLine + ' NOT NULL';
+
+          LDesc := LQryCols.FieldByName('DESCRICAO').AsString.Trim;
+          if LDesc <> '' then
+            LColLine := LColLine + ' -- ' + LDesc;
+
+          LColsArr.Add(LColLine);
+          LQryCols.Next;
+        end;
+
+        UpsertSessionCachedSchema(
+          LActualFull,
+          IfThen(LIsView, 'VIEW', 'TABELA'),
+          Format('[%s] %s%s -> Colunas: %s',
+            [IfThen(LIsView, 'VIEW', 'TABELA'),
+             LActualFull,
+             IfThen(LPkListText <> '', ' (PK: ' + LPkListText + ')', ''),
+             LCompactColsText])
+        );
+        Continue;
+      end;
+
+      // Verifica se é FUNCTION / PROCEDURE no PostgreSQL
+      try
+        LQryRoutine.Close;
+        LQryRoutine.ParamByName('OBJETO').AsString := LReqObj;
+        LQryRoutine.ParamByName('SCHEMA_FILTRO').AsString := LReqSchema;
+        LQryRoutine.Open;
+        if not LQryRoutine.Eof then
+        begin
+          LSchemaName := LQryRoutine.FieldByName('SCHEMA_NOME').AsString.Trim;
+          LActualObj := LQryRoutine.FieldByName('ROTINA_NOME').AsString.Trim;
+          if SameText(LSchemaName, 'public') then
+            LActualFull := LActualObj
+          else
+            LActualFull := LSchemaName + '.' + LActualObj;
+
+          LRetSet := LQryRoutine.FieldByName('RETORNA_CONJUNTO').AsBoolean;
+          LRoutineArgs := LQryRoutine.FieldByName('ARGUMENTOS').AsString.Trim;
+          LRoutineRet := LQryRoutine.FieldByName('RETORNO').AsString.Trim;
+
+          LTblObj.RemovePair('objeto').Free;
+          LTblObj.AddPair('objeto', LActualFull);
+          LTblObj.AddPair('schema', LSchemaName);
+          LTblObj.AddPair('existe', TJSONBool.Create(True));
+          LTblObj.AddPair('tipo_objeto', 'FUNCTION');
+          LTblObj.AddPair('selecionavel_no_from', TJSONBool.Create(LRetSet));
+          LTblObj.AddPair('argumentos', LRoutineArgs);
+          LTblObj.AddPair('retorno', LRoutineRet);
+
+          LSourceSQL := LQryRoutine.FieldByName('FONTE').AsString.Trim;
+          if LSourceSQL <> '' then
+          begin
+            if LSourceSQL.Length > 4500 then
+              LSourceSQL := LSourceSQL.Substring(0, 4500) + '...';
+            LTblObj.AddPair('fonte_sql', LSourceSQL);
+          end;
+
+          if FInspectedTables.IndexOf(LActualFull) < 0 then
+            FInspectedTables.Add(LActualFull.ToUpper);
+          if FInspectedTables.IndexOf(LActualObj) < 0 then
+            FInspectedTables.Add(LActualObj.ToUpper);
+
+          UpsertSessionCachedSchema(
+            LActualFull,
+            'FUNCTION',
+            Format('[FUNCTION] %s(%s) -> %s', [LActualFull, LRoutineArgs, LRoutineRet])
+          );
+          Continue;
+        end;
+      except
+      end;
+
+      LTblObj.AddPair('existe', TJSONBool.Create(False));
+    end;
+
+    Result := LRespObj.ToJSON;
+  finally
+    LQryRoutine.Free;
+    LQryCount.Free;
+    LQryViewDef.Free;
+    LQryFK.Free;
+    LQryPK.Free;
+    LQryCols.Free;
+    LQryRelMeta.Free;
+    LRespObj.Free;
+  end;
+end;
+
 function TTokensTokenFirebirdAIAgent.ToolExecutarSelect(const AArgsJSON: string;
   const AOnStepLog: TTokensTokenFBAgentLogProc): string;
 var
@@ -2324,7 +4876,7 @@ begin
   try
     try
       LoadTableCacheIfNeeded;
-      ValidateReadOnlySQL(LSQL, FEngineMajor, FEngineVersion);
+      ValidateReadOnlySQL(LSQL, FEngineMajor, FEngineVersion, FConfig.Driver, FEngineMinor, FIsMariaDB);
       ValidateTablesWereInspected(LSQL);
       if LSQL.EndsWith(';') then
         LSQL := LSQL.Substring(0, LSQL.Length - 1).Trim;
@@ -2434,7 +4986,9 @@ begin
         LRespObj.AddPair('linhas_retornadas', TJSONNumber.Create(LRowCount));
         if LHasMore then
         begin
-          if FEngineMajor >= 3 then
+          if FConfig.Driver in [dbdMySQL, dbdPostgreSQL] then
+            LPaginationSqlHint := Format('... ORDER BY <chave> LIMIT %d OFFSET <offset>', [LEffMaxRows])
+          else if FEngineMajor >= 3 then
             LPaginationSqlHint := Format(
               'SELECT FIRST %d SKIP <offset> ... (ou ... OFFSET <offset> ROWS FETCH FIRST %d ROWS ONLY)',
               [LEffMaxRows, LEffMaxRows])
@@ -2474,7 +5028,13 @@ begin
       on E: Exception do
       begin
         LRespObj.AddPair('ok', TJSONBool.Create(False));
-        LRespObj.AddPair('erro_firebird', E.Message);
+        if FConfig.Driver = dbdPostgreSQL then
+          LRespObj.AddPair('erro_postgresql', E.Message)
+        else if FConfig.Driver = dbdMySQL then
+          LRespObj.AddPair('erro_mysql', E.Message)
+        else
+          LRespObj.AddPair('erro_firebird', E.Message);
+        LRespObj.AddPair('erro_banco', E.Message);
         LRespObj.AddPair('sql_tentado', LSQL);
         if Assigned(AOnStepLog) then
           AOnStepLog('Ajustando consulta...');
@@ -2662,7 +5222,14 @@ begin
 
         LSchemaParsed := TJSONObject.ParseJSONValue(LSchemaRaw);
         if LSchemaParsed <> nil then
-          LRespObj.AddPair('estruturas_firebird_vinculadas', LSchemaParsed);
+        begin
+          if FConfig.Driver = dbdPostgreSQL then
+            LRespObj.AddPair('estruturas_postgresql_vinculadas', LSchemaParsed)
+          else if FConfig.Driver = dbdMySQL then
+            LRespObj.AddPair('estruturas_mysql_vinculadas', LSchemaParsed)
+          else
+            LRespObj.AddPair('estruturas_firebird_vinculadas', LSchemaParsed);
+        end;
       end;
 
       Result := LRespObj.ToJSON;
@@ -2717,7 +5284,9 @@ begin
     Result := ToolBuscarTabelasOuColunas(AToolCall.ArgumentsJSON, AOnStepLog)
   else if SameText(AToolCall.FunctionName, TOOL_ESTRUTURA_TABS) then
     Result := ToolObterEstruturaTabelas(AToolCall.ArgumentsJSON, AOnStepLog)
-  else if SameText(AToolCall.FunctionName, TOOL_EXECUTAR_SELECT) then
+  else if SameText(AToolCall.FunctionName, TOOL_EXECUTAR_SELECT_FB) or
+          SameText(AToolCall.FunctionName, TOOL_EXECUTAR_SELECT_MYSQL) or
+          SameText(AToolCall.FunctionName, TOOL_EXECUTAR_SELECT_PG) then
     Result := ToolExecutarSelect(AToolCall.ArgumentsJSON, AOnStepLog)
   else
     Result := Format('{"ok":false,"erro":"Ferramenta desconhecida: %s"}',
@@ -2966,6 +5535,9 @@ begin
                 LOutObj := TJSONObject(LOutVal);
                 if (LOutObj.GetValue('ok') is TJSONFalse) or
                    (LOutObj.GetValue('erro_firebird') <> nil) or
+                   (LOutObj.GetValue('erro_mysql') <> nil) or
+                   (LOutObj.GetValue('erro_postgresql') <> nil) or
+                   (LOutObj.GetValue('erro_banco') <> nil) or
                    (LOutObj.GetValue('erro') <> nil) then
                   LToolIsErr := True;
               end;
@@ -3067,6 +5639,8 @@ initialization
   GFBDriverLock := TCriticalSection.Create;
 
 finalization
+  FreeAndNil(GPGDriverLink);
+  FreeAndNil(GMySQLDriverLink);
   FreeAndNil(GFBDriverLink);
   FreeAndNil(GFBDriverLock);
 

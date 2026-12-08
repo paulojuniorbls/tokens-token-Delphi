@@ -25,6 +25,7 @@ object FrmMainDemo: TFrmMainDemo
     Align = alTop
     BevelOuter = bvNone
     TabOrder = 0
+    ExplicitWidth = 1018
     DesignSize = (
       1020
       168)
@@ -45,9 +46,9 @@ object FrmMainDemo: TFrmMainDemo
     object lblBanco: TLabel
       Left = 12
       Top = 51
-      Width = 60
+      Width = 36
       Height = 15
-      Caption = 'Banco FDB:'
+      Caption = 'Banco:'
     end
     object lblDbUser: TLabel
       Left = 432
@@ -143,12 +144,27 @@ object FrmMainDemo: TFrmMainDemo
       TabOrder = 3
       OnClick = chkDebugClick
     end
-    object edtBanco: TEdit
+    object cbxTipoBanco: TComboBox
       Left = 108
       Top = 48
-      Width = 310
+      Width = 94
       Height = 23
+      Style = csDropDownList
+      ItemIndex = 0
       TabOrder = 4
+      Text = 'Firebird'
+      OnSelect = cbxTipoBancoSelect
+      Items.Strings = (
+        'Firebird'
+        'MySQL'
+        'PostgreSQL')
+    end
+    object edtBanco: TEdit
+      Left = 206
+      Top = 48
+      Width = 212
+      Height = 23
+      TabOrder = 5
       Text = 'localhost:C:\Caminho\TokensToken.FDB'
       TextHint = 'localhost:C:\Caminho\TokensToken.FDB'
       OnChange = ConfigControlChange
@@ -159,7 +175,7 @@ object FrmMainDemo: TFrmMainDemo
       Top = 48
       Width = 82
       Height = 23
-      TabOrder = 5
+      TabOrder = 6
       Text = 'SYSDBA'
       OnChange = ConfigControlChange
       OnExit = ConfigFieldExit
@@ -170,29 +186,29 @@ object FrmMainDemo: TFrmMainDemo
       Width = 86
       Height = 23
       PasswordChar = '*'
-      TabOrder = 6
+      TabOrder = 7
       Text = 'masterkey'
       OnChange = ConfigControlChange
       OnExit = ConfigFieldExit
     end
     object btnTestarBanco: TButton
-      Left = 692
+      Left = 684
       Top = 46
-      Width = 88
+      Width = 82
       Height = 27
       Caption = 'Testar BD'
-      TabOrder = 7
+      TabOrder = 8
       OnClick = btnTestarBancoClick
     end
     object chkUsarBanco: TCheckBox
-      Left = 788
+      Left = 774
       Top = 50
-      Width = 94
+      Width = 110
       Height = 19
       Caption = 'Usar Firebird'
       Checked = True
       State = cbChecked
-      TabOrder = 8
+      TabOrder = 9
       OnClick = ConfigControlChange
     end
     object edtMaxRows: TEdit
@@ -243,16 +259,17 @@ object FrmMainDemo: TFrmMainDemo
     object edtEndpointUrl: TEdit
       Left = 468
       Top = 84
-      Width = 300
+      Width = 302
       Height = 23
       Anchors = [akLeft, akTop, akRight]
       Color = clBtnFace
       ReadOnly = True
       TabOrder = 11
       Text = 'Servidor HTTP parado'
+      ExplicitWidth = 300
     end
     object pnlFirewallStatus: TPanel
-      Left = 776
+      Left = 778
       Top = 83
       Width = 224
       Height = 25
@@ -264,6 +281,7 @@ object FrmMainDemo: TFrmMainDemo
       ShowHint = True
       TabOrder = 16
       OnClick = FirewallStatusClick
+      ExplicitLeft = 776
       object lblFirewallStatus: TLabel
         Left = 0
         Top = 0
@@ -290,7 +308,7 @@ object FrmMainDemo: TFrmMainDemo
     object edtPergunta: TEdit
       Left = 108
       Top = 124
-      Width = 637
+      Width = 639
       Height = 23
       Anchors = [akLeft, akTop, akRight]
       TabOrder = 12
@@ -298,9 +316,10 @@ object FrmMainDemo: TFrmMainDemo
         'Ex: Quantos clientes temos por UF? Quais os 10 primeiros produto' +
         's?'
       OnKeyPress = edtPerguntaKeyPress
+      ExplicitWidth = 637
     end
     object btnEnviar: TButton
-      Left = 753
+      Left = 755
       Top = 122
       Width = 85
       Height = 27
@@ -308,9 +327,10 @@ object FrmMainDemo: TFrmMainDemo
       Caption = 'Enviar'
       TabOrder = 13
       OnClick = btnEnviarClick
+      ExplicitLeft = 753
     end
     object btnParar: TButton
-      Left = 844
+      Left = 846
       Top = 122
       Width = 75
       Height = 27
@@ -319,9 +339,10 @@ object FrmMainDemo: TFrmMainDemo
       Enabled = False
       TabOrder = 14
       OnClick = btnPararClick
+      ExplicitLeft = 844
     end
     object btnLimpar: TButton
-      Left = 925
+      Left = 927
       Top = 122
       Width = 75
       Height = 27
@@ -329,6 +350,7 @@ object FrmMainDemo: TFrmMainDemo
       Caption = 'Limpar'
       TabOrder = 15
       OnClick = btnLimparClick
+      ExplicitLeft = 925
     end
   end
   object pnlClient: TPanel
@@ -343,6 +365,8 @@ object FrmMainDemo: TFrmMainDemo
     Padding.Right = 12
     Padding.Bottom = 4
     TabOrder = 1
+    ExplicitWidth = 1018
+    ExplicitHeight = 478
     object splDebug: TSplitter
       Left = 12
       Top = 237
@@ -367,6 +391,8 @@ object FrmMainDemo: TFrmMainDemo
       ReadOnly = True
       ScrollBars = ssVertical
       TabOrder = 0
+      ExplicitWidth = 994
+      ExplicitHeight = 225
     end
     object pnlDebug: TPanel
       Left = 12
@@ -376,6 +402,8 @@ object FrmMainDemo: TFrmMainDemo
       Align = alBottom
       BevelOuter = bvNone
       TabOrder = 1
+      ExplicitTop = 234
+      ExplicitWidth = 994
       object pnlDebugHeader: TPanel
         Left = 0
         Top = 0
@@ -386,6 +414,7 @@ object FrmMainDemo: TFrmMainDemo
         Padding.Top = 2
         Padding.Bottom = 2
         TabOrder = 0
+        ExplicitWidth = 994
         object lblDebugTitle: TLabel
           Left = 0
           Top = 2
@@ -393,8 +422,8 @@ object FrmMainDemo: TFrmMainDemo
           Height = 24
           Align = alClient
           Caption = 
-            'CONSOLE DE DEBUG (Pensamento '#8226' Tools '#8226' SQL Firebird '#8226' Erros do S' +
-            'istema)'
+            'CONSOLE DE DEBUG (Pensamento '#8226' Tools '#8226' SQL Banco '#8226' Erros do Sist' +
+            'ema)'
           Font.Charset = DEFAULT_CHARSET
           Font.Color = clWindowText
           Font.Height = -12
@@ -414,6 +443,7 @@ object FrmMainDemo: TFrmMainDemo
           Caption = 'Copiar Debug'
           TabOrder = 0
           OnClick = btnCopiarDebugClick
+          ExplicitLeft = 804
         end
         object btnLimparDebug: TButton
           Left = 901
@@ -424,6 +454,7 @@ object FrmMainDemo: TFrmMainDemo
           Caption = 'Limpar Debug'
           TabOrder = 1
           OnClick = btnLimparDebugClick
+          ExplicitLeft = 899
         end
       end
       object mmoDebug: TMemo
@@ -442,6 +473,7 @@ object FrmMainDemo: TFrmMainDemo
         ReadOnly = True
         ScrollBars = ssVertical
         TabOrder = 1
+        ExplicitWidth = 994
       end
     end
   end
@@ -455,6 +487,8 @@ object FrmMainDemo: TFrmMainDemo
     Padding.Left = 12
     Padding.Right = 12
     TabOrder = 2
+    ExplicitTop = 646
+    ExplicitWidth = 1018
     object lblStatus: TLabel
       Left = 12
       Top = 0

@@ -137,6 +137,7 @@ type
     FLastFirewallCheck: TTokensTokenFirewallPortCheckResult;
     FLastFirewallCheckTick: UInt64;
     FCachedFBConfigSig: string;
+    FCachedSchemaSig: string;
     FCachedFBVersion: string;
     FCachedFBProbeTick: UInt64;
     FClosing: Boolean;
@@ -260,6 +261,7 @@ begin
   FLastFirewallCheck := Default(TTokensTokenFirewallPortCheckResult);
   FLastFirewallCheckTick := 0;
   FCachedFBConfigSig := '';
+  FCachedSchemaSig := '';
   FCachedFBVersion := '';
   FCachedFBProbeTick := 0;
   FClosing := False;
@@ -315,7 +317,8 @@ end;
 class function TTokensTokenIAHttpServer.BuildFBConfigSignature(
   const ACfg: TTokensTokenFirebirdConfig): string;
 begin
-  Result := ACfg.Server.Trim.ToLower + '|' + IntToStr(ACfg.Port) + '|' +
+  Result := TTokensTokenFirebirdAIAgent.DbDriverToCode(ACfg.Driver) + '|' +
+            ACfg.Server.Trim.ToLower + '|' + IntToStr(ACfg.Port) + '|' +
             ACfg.Database.Trim.ToLower + '|' + ACfg.UserName.Trim.ToLower + '|' +
             ACfg.Password + '|' + ACfg.VendorLib.Trim.ToLower;
 end;
@@ -323,15 +326,20 @@ end;
 class function TTokensTokenIAHttpServer.BuildFBSchemaSignature(
   const ACfg: TTokensTokenFirebirdConfig): string;
 begin
-  Result := ACfg.Server.Trim.ToLower + '|' + IntToStr(ACfg.Port) + '|' +
+  Result := TTokensTokenFirebirdAIAgent.DbDriverToCode(ACfg.Driver) + '|' +
+            ACfg.Server.Trim.ToLower + '|' + IntToStr(ACfg.Port) + '|' +
             ACfg.Database.Trim.ToLower;
 end;
 
 procedure TTokensTokenIAHttpServer.UpdateConfig(const AConfig: TTokensTokenHttpRuntimeConfig);
 var
-  LNewSig: string;
+  LNewSig, LNewSchemaSig: string;
+  LPurgedCount: Integer;
 begin
   LNewSig := BuildFBConfigSignature(AConfig.FirebirdConfig);
+  LNewSchemaSig := BuildFBSchemaSignature(AConfig.FirebirdConfig);
+  LPurgedCount := 0;
+
   FLock.Enter;
   try
     if LNewSig <> FCachedFBConfigSig then
@@ -340,10 +348,30 @@ begin
       FCachedFBVersion := '';
       FCachedFBProbeTick := 0;
     end;
+
+    // Se o motor de banco (Firebird <-> MySQL) ou o banco configurado mudou,
+    // expurga todas as sessões e caches ativos para evitar conflito de tabelas/dialeto SQL!
+    if (FCachedSchemaSig <> '') and (FCachedSchemaSig <> LNewSchemaSig) then
+    begin
+      LPurgedCount := FSessions.Count;
+      FSessions.Clear;
+      FSessionOrder.Clear;
+      SaveSessionsToDiskLocked;
+    end;
+    FCachedSchemaSig := LNewSchemaSig;
+
     FConfig := AConfig;
   finally
     FLock.Leave;
   end;
+
+  if (LPurgedCount > 0) and (not FClosing) and Assigned(FOnDebugLog) then
+    FOnDebugLog('local', adkSystem,
+      'Banco de dados alterado -> caches e sessões HTTP limpos automaticamente',
+      Format('Sessões limpas: %d | Novo motor/banco: %s (%s)',
+        [LPurgedCount,
+         TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(AConfig.FirebirdConfig.Driver),
+         AConfig.FirebirdConfig.Database.Trim]));
 end;
 
 procedure TTokensTokenIAHttpServer.SetDetectedFirebirdVersion(const AVersion: string);
@@ -1191,21 +1219,28 @@ begin
     PruneSessionsLocked;
     if FSessions.TryGetValue(LKey, LData) then
     begin
+      // Se a sessão salva em disco pertencer a outro banco ou a outro motor (Firebird vs MySQL),
+      // descarta integralmente para evitar poluir o histórico com estruturas/SQL do outro banco.
+      if (ADbSchemaSig <> '') and (LData.DatabaseSignature <> '') and
+         (not SameText(LData.DatabaseSignature, ADbSchemaSig)) then
+      begin
+        FSessionOrder.Remove(LKey);
+        FSessions.Remove(LKey);
+        SaveSessionsToDiskLocked;
+        Exit;
+      end;
+
       AFoundSession := True;
       LData.LastAccessAt := Now;
       TouchSessionOrderLocked(LKey);
       AMessages := Copy(LData.Messages, 0, Length(LData.Messages));
       AAgentState.ConversationSummary := LData.AgentState.ConversationSummary;
-      if (ADbSchemaSig = '') or (LData.DatabaseSignature = '') or
-         SameText(LData.DatabaseSignature, ADbSchemaSig) then
-      begin
-        AAgentState.CachedSchemas := Copy(LData.AgentState.CachedSchemas, 0,
-          Length(LData.AgentState.CachedSchemas));
-        AAgentState.ActiveArticleCodes := Copy(LData.AgentState.ActiveArticleCodes, 0,
-          Length(LData.AgentState.ActiveArticleCodes));
-        AAgentState.LastQueries := Copy(LData.AgentState.LastQueries, 0,
-          Length(LData.AgentState.LastQueries));
-      end;
+      AAgentState.CachedSchemas := Copy(LData.AgentState.CachedSchemas, 0,
+        Length(LData.AgentState.CachedSchemas));
+      AAgentState.ActiveArticleCodes := Copy(LData.AgentState.ActiveArticleCodes, 0,
+        Length(LData.AgentState.ActiveArticleCodes));
+      AAgentState.LastQueries := Copy(LData.AgentState.LastQueries, 0,
+        Length(LData.AgentState.LastQueries));
       APromptSystem := LData.PromptSystem;
       AArticles := Copy(LData.Articles, 0, Length(LData.Articles));
     end;
@@ -2444,8 +2479,28 @@ begin
       LRespJson.AddPair('firewall_porta_aberta', TJSONBool.Create(LFwStatus.IsOpen));
       LRespJson.AddPair('firewall_resumo', LFwStatus.Summary);
       LRespJson.AddPair('modelo', LCfg.LLMModel);
-      LRespJson.AddPair('firebird_ativo', TJSONBool.Create(LCfg.UseFirebird));
-      LRespJson.AddPair('firebird_versao', ResolveDetectedFirebirdVersion(LCfg));
+      LRespJson.AddPair('banco_ativo', TJSONBool.Create(LCfg.UseFirebird));
+      LRespJson.AddPair('banco_tipo',
+        TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(LCfg.FirebirdConfig.Driver));
+      LRespJson.AddPair('banco_versao', ResolveDetectedFirebirdVersion(LCfg));
+      LRespJson.AddPair('firebird_ativo',
+        TJSONBool.Create(LCfg.UseFirebird and (LCfg.FirebirdConfig.Driver = dbdFirebird)));
+      if LCfg.FirebirdConfig.Driver = dbdFirebird then
+        LRespJson.AddPair('firebird_versao', ResolveDetectedFirebirdVersion(LCfg))
+      else
+        LRespJson.AddPair('firebird_versao', '');
+      LRespJson.AddPair('mysql_ativo',
+        TJSONBool.Create(LCfg.UseFirebird and (LCfg.FirebirdConfig.Driver = dbdMySQL)));
+      if LCfg.FirebirdConfig.Driver = dbdMySQL then
+        LRespJson.AddPair('mysql_versao', ResolveDetectedFirebirdVersion(LCfg))
+      else
+        LRespJson.AddPair('mysql_versao', '');
+      LRespJson.AddPair('postgresql_ativo',
+        TJSONBool.Create(LCfg.UseFirebird and (LCfg.FirebirdConfig.Driver = dbdPostgreSQL)));
+      if LCfg.FirebirdConfig.Driver = dbdPostgreSQL then
+        LRespJson.AddPair('postgresql_versao', ResolveDetectedFirebirdVersion(LCfg))
+      else
+        LRespJson.AddPair('postgresql_versao', '');
       LRespJson.AddPair('artigos_suportados', TJSONBool.Create(True));
       LRespJson.AddPair('sync_suportado', TJSONBool.Create(True));
       LRespJson.AddPair('compactacao_inteligente', TJSONBool.Create(True));

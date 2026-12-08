@@ -43,6 +43,7 @@ type
     cbxModel: TComboBox;
     chkStream: TCheckBox;
     chkDebug: TCheckBox;
+    cbxTipoBanco: TComboBox;
     edtBanco: TEdit;
     edtDbUser: TEdit;
     edtDbPass: TEdit;
@@ -85,6 +86,7 @@ type
     procedure chkDebugClick(Sender: TObject);
     procedure cbxModelDropDown(Sender: TObject);
     procedure cbxModelSelect(Sender: TObject);
+    procedure cbxTipoBancoSelect(Sender: TObject);
     procedure btnToggleHttpClick(Sender: TObject);
     procedure btnWebLocalhostClick(Sender: TObject);
     procedure FirewallStatusClick(Sender: TObject);
@@ -103,7 +105,22 @@ type
     FFBAgent: TTokensTokenFirebirdAIAgent;
     FHttpServer: TTokensTokenIAHttpServer;
     FFrmWebLocalhost: TFrmWebLocalhostDemo;
+    FCurrentDriver: TTokensTokenDbDriver;
+    FFirebirdBancoProfile: string;
+    FFirebirdUserProfile: string;
+    FFirebirdPassProfile: string;
+    FFirebirdVendorLib: string;
+    FMySQLBancoProfile: string;
+    FMySQLUserProfile: string;
+    FMySQLPassProfile: string;
+    FMySQLVendorLib: string;
+    FPostgreSQLBancoProfile: string;
+    FPostgreSQLUserProfile: string;
+    FPostgreSQLPassProfile: string;
+    FPostgreSQLVendorLib: string;
     FLastDbSignature: string;
+    FLastDbSchemaSignature: string;
+    FLastSavedTipoBanco: string;
     FLastSavedApiKey: string;
     FLastSavedModel: string;
     FLastSavedBanco: string;
@@ -128,7 +145,11 @@ type
     procedure RestoreFromTray;
 
     function GetExeDisplayName: string;
-    procedure UpdateWindowCaption(const AFBVersion: string = '');
+    function GetSelectedDbDriver: TTokensTokenDbDriver;
+    procedure SetSelectedDbDriver(ADriver: TTokensTokenDbDriver);
+    procedure UpdateDatabaseDriverUiLabels;
+    procedure PurgeAllCachesAndSessionsOnDatabaseChange(const AReason: string);
+    procedure UpdateWindowCaption(const ADbVersion: string = '');
     function GetSelectedModel: string;
     procedure SetSelectedModel(const AModel: string);
     function GetIniFilePath: string;
@@ -176,16 +197,29 @@ implementation
 {$R *.dfm}
 
 const
-  INI_SECTION_CONFIG = 'Configuracao';
-  INI_KEY_API_KEY    = 'ApiKey';
-  INI_KEY_MODELO     = 'Modelo';
-  INI_KEY_BANCO      = 'Banco';
-  INI_KEY_DB_USER    = 'DbUser';
-  INI_KEY_DB_PASS    = 'DbPass';
-  INI_KEY_VENDOR_LIB = 'VendorLib';
-  INI_KEY_MAX_ROWS   = 'MaxQueryRows';
-  INI_KEY_PORTA      = 'Porta';
-  INI_KEY_DEBUG      = 'Debug';
+  INI_SECTION_CONFIG        = 'Configuracao';
+  INI_KEY_API_KEY           = 'ApiKey';
+  INI_KEY_MODELO            = 'Modelo';
+  INI_KEY_TIPO_BANCO        = 'TipoBanco';
+  INI_KEY_BANCO             = 'Banco';
+  INI_KEY_DB_USER           = 'DbUser';
+  INI_KEY_DB_PASS           = 'DbPass';
+  INI_KEY_VENDOR_LIB        = 'VendorLib';
+  INI_KEY_FB_BANCO          = 'FirebirdBanco';
+  INI_KEY_FB_USER           = 'FirebirdUser';
+  INI_KEY_FB_PASS           = 'FirebirdPass';
+  INI_KEY_FB_VENDOR_LIB     = 'FirebirdVendorLib';
+  INI_KEY_MYSQL_BANCO       = 'MySQLBanco';
+  INI_KEY_MYSQL_USER        = 'MySQLUser';
+  INI_KEY_MYSQL_PASS        = 'MySQLPass';
+  INI_KEY_MYSQL_VENDOR_LIB  = 'MySQLVendorLib';
+  INI_KEY_PG_BANCO          = 'PostgreSQLBanco';
+  INI_KEY_PG_USER           = 'PostgreSQLUser';
+  INI_KEY_PG_PASS           = 'PostgreSQLPass';
+  INI_KEY_PG_VENDOR_LIB     = 'PostgreSQLVendorLib';
+  INI_KEY_MAX_ROWS          = 'MaxQueryRows';
+  INI_KEY_PORTA             = 'Porta';
+  INI_KEY_DEBUG             = 'Debug';
 
   DEMO_DEFAULT_REGRAS_PROMPTSYSTEM =
     'Você é um agente inteligente de gestão empresarial que atua como um verdadeiro ' +
@@ -204,16 +238,97 @@ begin
     Result := 'TokensToken Integra IA';
 end;
 
-procedure TFrmMainDemo.UpdateWindowCaption(const AFBVersion: string);
-var
-  LFBPart: string;
+function TFrmMainDemo.GetSelectedDbDriver: TTokensTokenDbDriver;
 begin
-  if AFBVersion.Trim <> '' then
-    LFBPart := 'Firebird ' + AFBVersion.Trim
+  if Assigned(cbxTipoBanco) then
+  begin
+    case cbxTipoBanco.ItemIndex of
+      1: Result := dbdMySQL;
+      2: Result := dbdPostgreSQL;
+    else
+      Result := TTokensTokenFirebirdAIAgent.ParseDbDriver(cbxTipoBanco.Text, dbdFirebird);
+    end;
+  end
   else
-    LFBPart := 'Firebird';
+    Result := FCurrentDriver;
+end;
+
+procedure TFrmMainDemo.SetSelectedDbDriver(ADriver: TTokensTokenDbDriver);
+begin
+  FCurrentDriver := ADriver;
+  if Assigned(cbxTipoBanco) then
+  begin
+    case ADriver of
+      dbdMySQL:      cbxTipoBanco.ItemIndex := 1;
+      dbdPostgreSQL: cbxTipoBanco.ItemIndex := 2;
+    else
+      cbxTipoBanco.ItemIndex := 0;
+    end;
+  end;
+  UpdateDatabaseDriverUiLabels;
+end;
+
+procedure TFrmMainDemo.UpdateDatabaseDriverUiLabels;
+begin
+  case GetSelectedDbDriver of
+    dbdMySQL:
+      begin
+        edtBanco.TextHint := 'localhost:3306/nome_banco';
+        edtBanco.Hint := 'Formatos aceitos: localhost:3306/meu_banco | 192.168.0.10/3306:meu_banco | meu_banco';
+        chkUsarBanco.Caption := 'Usar MySQL';
+      end;
+    dbdPostgreSQL:
+      begin
+        edtBanco.TextHint := 'localhost:5432/nome_banco';
+        edtBanco.Hint := 'Formatos aceitos: localhost:5432/meu_banco | 192.168.0.10/5432:meu_banco | meu_banco';
+        chkUsarBanco.Caption := 'Usar PostgreSQL';
+      end;
+  else
+    edtBanco.TextHint := 'localhost:C:\Caminho\TokensToken.FDB';
+    edtBanco.Hint := 'Formatos aceitos: localhost:C:\Pasta\Banco.FDB | 192.168.0.10/3050:D:\Banco.FDB';
+    chkUsarBanco.Caption := 'Usar Firebird';
+  end;
+  edtBanco.ShowHint := True;
+end;
+
+procedure TFrmMainDemo.PurgeAllCachesAndSessionsOnDatabaseChange(const AReason: string);
+begin
+  if Assigned(FFBAgent) then
+  begin
+    FFBAgent.Disconnect;
+    FFBAgent.ClearConversation;
+  end;
+  if Assigned(FLLM) then
+  begin
+    FLLM.ClearHistory;
+    FLLM.ConversationSummary := '';
+  end;
+  if Assigned(FHttpServer) then
+  begin
+    FHttpServer.ClearAllSessions;
+    FHttpServer.SetDetectedFirebirdVersion('');
+  end;
+  if Assigned(mmoResposta) then
+    mmoResposta.Clear;
+  if Assigned(FFrmWebLocalhost) and FFrmWebLocalhost.Visible then
+    FFrmWebLocalhost.btnReloadPageClick(nil);
+
+  LogDebug(adkSystem,
+    'Troca de banco detectada -> caches, histórico e sessões limpos para evitar conflitos',
+    AReason);
+end;
+
+procedure TFrmMainDemo.UpdateWindowCaption(const ADbVersion: string);
+var
+  LDbName, LDbPart: string;
+begin
+  LDbName := TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(GetSelectedDbDriver);
+  if ADbVersion.Trim <> '' then
+    LDbPart := LDbName + ' ' + ADbVersion.Trim
+  else
+    LDbPart := LDbName;
   Caption := Format('TokensToken Integra IA [%s] - Chat LLM + %s + API HTTP',
-    [GetExeDisplayName, LFBPart]);
+    [GetExeDisplayName, LDbPart]);
 end;
 
 function TFrmMainDemo.GetSelectedModel: string;
@@ -288,6 +403,7 @@ end;
 function TFrmMainDemo.HasUnsavedConfigChanges: Boolean;
 begin
   Result :=
+    (TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(GetSelectedDbDriver) <> FLastSavedTipoBanco) or
     (Trim(edtApiKey.Text) <> FLastSavedApiKey) or
     (GetSelectedModel <> FLastSavedModel) or
     (Trim(edtBanco.Text) <> FLastSavedBanco) or
@@ -300,8 +416,9 @@ end;
 
 procedure TFrmMainDemo.LoadConfigFromIni;
 var
-  LIniPath, LReadIniPath, LDefaultBanco, LApiKey, LModel, LBanco, LDbUser, LDbPass, LPortaStr: string;
+  LIniPath, LReadIniPath, LDefaultBanco, LApiKey, LModel, LTipoBancoStr, LBanco, LDbUser, LDbPass, LPortaStr: string;
   LPorta: Integer;
+  LDriver: TTokensTokenDbDriver;
   LIni: TIniFile;
   LPrecisaSalvar, LDebugAtivo: Boolean;
 begin
@@ -322,10 +439,54 @@ begin
     try
       LApiKey := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_API_KEY, ''));
       LModel := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MODELO, ''));
+      LTipoBancoStr := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_TIPO_BANCO, 'Firebird'));
+      LDriver := TTokensTokenFirebirdAIAgent.ParseDbDriver(LTipoBancoStr, dbdFirebird);
+
       LBanco := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_BANCO, ''));
       LDbUser := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_DB_USER, ''));
       LDbPass := LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_DB_PASS, '');
       FVendorLib := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_VENDOR_LIB, ''));
+
+      FFirebirdBancoProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_FB_BANCO, ''));
+      FFirebirdUserProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_FB_USER, ''));
+      FFirebirdPassProfile := LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_FB_PASS, '');
+      FFirebirdVendorLib := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_FB_VENDOR_LIB, ''));
+
+      FMySQLBancoProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MYSQL_BANCO, ''));
+      FMySQLUserProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MYSQL_USER, ''));
+      FMySQLPassProfile := LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MYSQL_PASS, '');
+      FMySQLVendorLib := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MYSQL_VENDOR_LIB, ''));
+
+      FPostgreSQLBancoProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_PG_BANCO, ''));
+      FPostgreSQLUserProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_PG_USER, ''));
+      FPostgreSQLPassProfile := LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_PG_PASS, '');
+      FPostgreSQLVendorLib := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_PG_VENDOR_LIB, ''));
+
+      case LDriver of
+        dbdMySQL:
+          begin
+            if FMySQLBancoProfile = '' then FMySQLBancoProfile := LBanco;
+            if FMySQLUserProfile = '' then FMySQLUserProfile := LDbUser;
+            if FMySQLPassProfile = '' then FMySQLPassProfile := LDbPass;
+            if FMySQLVendorLib = '' then FMySQLVendorLib := FVendorLib;
+            FVendorLib := FMySQLVendorLib;
+          end;
+        dbdPostgreSQL:
+          begin
+            if FPostgreSQLBancoProfile = '' then FPostgreSQLBancoProfile := LBanco;
+            if FPostgreSQLUserProfile = '' then FPostgreSQLUserProfile := LDbUser;
+            if FPostgreSQLPassProfile = '' then FPostgreSQLPassProfile := LDbPass;
+            if FPostgreSQLVendorLib = '' then FPostgreSQLVendorLib := FVendorLib;
+            FVendorLib := FPostgreSQLVendorLib;
+          end;
+      else
+        if FFirebirdBancoProfile = '' then FFirebirdBancoProfile := LBanco;
+        if FFirebirdUserProfile = '' then FFirebirdUserProfile := LDbUser;
+        if FFirebirdPassProfile = '' then FFirebirdPassProfile := LDbPass;
+        if FFirebirdVendorLib = '' then FFirebirdVendorLib := FVendorLib;
+        FVendorLib := FFirebirdVendorLib;
+      end;
+
       if LIni.ValueExists(INI_SECTION_CONFIG, INI_KEY_MAX_ROWS) then
       begin
         FMaxQueryRows := LIni.ReadInteger(INI_SECTION_CONFIG, INI_KEY_MAX_ROWS,
@@ -374,27 +535,95 @@ begin
       LPrecisaSalvar := True;
     end;
 
-    if LBanco = '' then
-    begin
-      LBanco := LDefaultBanco;
-      LPrecisaSalvar := True;
-    end;
-
-    if LDbUser = '' then
-    begin
-      LDbUser := Trim(edtDbUser.Text);
+    case LDriver of
+      dbdMySQL:
+        begin
+          if LBanco = '' then
+          begin
+            if FMySQLBancoProfile <> '' then
+              LBanco := FMySQLBancoProfile
+            else
+              LBanco := 'localhost:3306/meu_banco';
+            LPrecisaSalvar := True;
+          end;
+          if LDbUser = '' then
+          begin
+            if FMySQLUserProfile <> '' then
+              LDbUser := FMySQLUserProfile
+            else
+              LDbUser := TOKENSTOKEN_MYSQL_DEFAULT_USER;
+            LPrecisaSalvar := True;
+          end;
+          FMySQLBancoProfile := LBanco;
+          FMySQLUserProfile := LDbUser;
+          FMySQLPassProfile := LDbPass;
+        end;
+      dbdPostgreSQL:
+        begin
+          if LBanco = '' then
+          begin
+            if FPostgreSQLBancoProfile <> '' then
+              LBanco := FPostgreSQLBancoProfile
+            else
+              LBanco := 'localhost:5432/meu_banco';
+            LPrecisaSalvar := True;
+          end;
+          if LDbUser = '' then
+          begin
+            if FPostgreSQLUserProfile <> '' then
+              LDbUser := FPostgreSQLUserProfile
+            else
+              LDbUser := TOKENSTOKEN_PG_DEFAULT_USER;
+            LPrecisaSalvar := True;
+          end;
+          FPostgreSQLBancoProfile := LBanco;
+          FPostgreSQLUserProfile := LDbUser;
+          FPostgreSQLPassProfile := LDbPass;
+        end;
+    else
+      if LBanco = '' then
+      begin
+        if FFirebirdBancoProfile <> '' then
+          LBanco := FFirebirdBancoProfile
+        else
+          LBanco := LDefaultBanco;
+        LPrecisaSalvar := True;
+      end;
       if LDbUser = '' then
-        LDbUser := TOKENSTOKEN_FB_DEFAULT_USER;
-      LPrecisaSalvar := True;
+      begin
+        LDbUser := Trim(edtDbUser.Text);
+        if LDbUser = '' then
+          LDbUser := TOKENSTOKEN_FB_DEFAULT_USER;
+        LPrecisaSalvar := True;
+      end;
+      if LDbPass = '' then
+      begin
+        LDbPass := edtDbPass.Text;
+        if LDbPass = '' then
+          LDbPass := TOKENSTOKEN_FB_DEFAULT_PASS;
+        LPrecisaSalvar := True;
+      end;
+      FFirebirdBancoProfile := LBanco;
+      FFirebirdUserProfile := LDbUser;
+      FFirebirdPassProfile := LDbPass;
     end;
 
-    if LDbPass = '' then
-    begin
-      LDbPass := edtDbPass.Text;
-      if LDbPass = '' then
-        LDbPass := TOKENSTOKEN_FB_DEFAULT_PASS;
-      LPrecisaSalvar := True;
-    end;
+    if FFirebirdBancoProfile = '' then
+      FFirebirdBancoProfile := LDefaultBanco;
+    if FFirebirdUserProfile = '' then
+      FFirebirdUserProfile := TOKENSTOKEN_FB_DEFAULT_USER;
+    if FFirebirdPassProfile = '' then
+      FFirebirdPassProfile := TOKENSTOKEN_FB_DEFAULT_PASS;
+
+    if FMySQLBancoProfile = '' then
+      FMySQLBancoProfile := 'localhost:3306/meu_banco';
+    if FMySQLUserProfile = '' then
+      FMySQLUserProfile := TOKENSTOKEN_MYSQL_DEFAULT_USER;
+
+    if FPostgreSQLBancoProfile = '' then
+      FPostgreSQLBancoProfile := 'localhost:5432/meu_banco';
+    if FPostgreSQLUserProfile = '' then
+      FPostgreSQLUserProfile := TOKENSTOKEN_PG_DEFAULT_USER;
 
     LPorta := StrToIntDef(LPortaStr, 0);
     if (LPorta <= 0) or (LPorta > 65535) then
@@ -408,6 +637,7 @@ begin
     else
       LPortaStr := IntToStr(LPorta);
 
+    SetSelectedDbDriver(LDriver);
     edtApiKey.Text := LApiKey;
     SetSelectedModel(LModel);
     edtBanco.Text := LBanco;
@@ -428,6 +658,7 @@ begin
       FFBAgent.MaxFieldTextLength := TOKENSTOKEN_FB_DEFAULT_MAX_FIELD_TEXT_LEN;
     end;
 
+    FLastSavedTipoBanco := TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(LDriver);
     FLastSavedApiKey := LApiKey;
     FLastSavedModel := LModel;
     FLastSavedBanco := LBanco;
@@ -447,9 +678,12 @@ end;
 procedure TFrmMainDemo.SaveConfigToIni;
 var
   LIni: TIniFile;
-  LApiKey, LModel, LBanco, LDbUser, LDbPass, LPortaStr: string;
+  LApiKey, LModel, LTipoStr, LBanco, LDbUser, LDbPass, LPortaStr: string;
   LPorta, LMaxRows: Integer;
+  LDriver: TTokensTokenDbDriver;
 begin
+  LDriver := GetSelectedDbDriver;
+  LTipoStr := TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(LDriver);
   LApiKey := Trim(edtApiKey.Text);
   LModel := GetSelectedModel;
   LBanco := Trim(edtBanco.Text);
@@ -459,9 +693,31 @@ begin
   LPortaStr := Trim(edtPortaHttp.Text);
   LPorta := StrToIntDef(LPortaStr, 0);
 
+  case LDriver of
+    dbdMySQL:
+      begin
+        if LBanco <> '' then FMySQLBancoProfile := LBanco;
+        if LDbUser <> '' then FMySQLUserProfile := LDbUser;
+        FMySQLPassProfile := LDbPass;
+      end;
+    dbdPostgreSQL:
+      begin
+        if LBanco <> '' then FPostgreSQLBancoProfile := LBanco;
+        if LDbUser <> '' then FPostgreSQLUserProfile := LDbUser;
+        FPostgreSQLPassProfile := LDbPass;
+      end;
+  else
+    if LBanco <> '' then FFirebirdBancoProfile := LBanco;
+    if LDbUser <> '' then FFirebirdUserProfile := LDbUser;
+    if LDbPass <> '' then FFirebirdPassProfile := LDbPass;
+  end;
+
   try
     LIni := TIniFile.Create(GetIniFilePath);
     try
+      LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_TIPO_BANCO, LTipoStr);
+      FLastSavedTipoBanco := LTipoStr;
+
       if LApiKey <> '' then
       begin
         LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_API_KEY, LApiKey);
@@ -486,11 +742,33 @@ begin
         FLastSavedDbUser := LDbUser;
       end;
 
-      if LDbPass <> '' then
-      begin
-        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_DB_PASS, LDbPass);
-        FLastSavedDbPass := LDbPass;
-      end;
+      LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_DB_PASS, LDbPass);
+      FLastSavedDbPass := LDbPass;
+
+      if FFirebirdBancoProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_FB_BANCO, FFirebirdBancoProfile);
+      if FFirebirdUserProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_FB_USER, FFirebirdUserProfile);
+      if FFirebirdPassProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_FB_PASS, FFirebirdPassProfile);
+      if FFirebirdVendorLib <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_FB_VENDOR_LIB, FFirebirdVendorLib);
+
+      if FMySQLBancoProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MYSQL_BANCO, FMySQLBancoProfile);
+      if FMySQLUserProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MYSQL_USER, FMySQLUserProfile);
+      LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MYSQL_PASS, FMySQLPassProfile);
+      if FMySQLVendorLib <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MYSQL_VENDOR_LIB, FMySQLVendorLib);
+
+      if FPostgreSQLBancoProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_PG_BANCO, FPostgreSQLBancoProfile);
+      if FPostgreSQLUserProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_PG_USER, FPostgreSQLUserProfile);
+      LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_PG_PASS, FPostgreSQLPassProfile);
+      if FPostgreSQLVendorLib <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_PG_VENDOR_LIB, FPostgreSQLVendorLib);
 
       if FVendorLib <> '' then
         LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_VENDOR_LIB, FVendorLib);
@@ -577,6 +855,8 @@ begin
   UpdateDebugUiState;
 
   FLastDbSignature := '';
+  FLastDbSchemaSignature := TTokensTokenFirebirdAIAgent.DbDriverToCode(GetSelectedDbDriver) + '|' +
+                            Trim(edtBanco.Text).ToLower;
   FLastFirewallResult := Default(TTokensTokenFirewallPortCheckResult);
   FBusy := False;
   FCancelRequested := False;
@@ -594,8 +874,10 @@ begin
   trayIcon.Visible := True;
 
   LogDebug(adkSystem, 'Aplicação iniciada (Modo Debug ativo)',
-    Format('Executável: %s | Modelo inicial: %s | Banco configurado: %s | INI: %s',
-      [ExtractFileName(ParamStr(0)), GetSelectedModel, Trim(edtBanco.Text), GetIniFilePath]));
+    Format('Executável: %s | Modelo inicial: %s | Motor: %s | Banco configurado: %s | INI: %s',
+      [ExtractFileName(ParamStr(0)), GetSelectedModel,
+       TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(GetSelectedDbDriver),
+       Trim(edtBanco.Text), GetIniFilePath]));
   if LCreatedDefaultRules then
     LogDebug(adkSystem,
       'Arquivo ' + TOKENSTOKEN_DEFAULT_MIRROR_FILENAME +
@@ -740,7 +1022,7 @@ end;
 
 procedure TFrmMainDemo.ConfigFieldExit(Sender: TObject);
 var
-  LApiKey, LModel, LBanco, LDbUser, LDbPass, LMaxRowsStr, LPorta: string;
+  LApiKey, LModel, LBanco, LDbUser, LDbPass, LMaxRowsStr, LPorta, LNewSchemaSig: string;
   LParsedMaxRows: Integer;
 begin
   if FLoadingConfig or FClosing or (csDestroying in ComponentState) then
@@ -770,11 +1052,25 @@ begin
   LMaxRowsStr := Trim(edtMaxRows.Text);
   LPorta := Trim(edtPortaHttp.Text);
 
+  if (Sender = edtBanco) and (LBanco <> '') and (LBanco <> FLastSavedBanco) then
+  begin
+    LNewSchemaSig := TTokensTokenFirebirdAIAgent.DbDriverToCode(GetSelectedDbDriver) + '|' + LBanco.ToLower;
+    if (FLastDbSchemaSignature <> '') and (FLastDbSchemaSignature <> LNewSchemaSig) then
+    begin
+      FLastDbSchemaSignature := LNewSchemaSig;
+      FLastDbSignature := '';
+      PurgeAllCachesAndSessionsOnDatabaseChange(
+        Format('Endereço/caminho do banco alterado para %s (%s)',
+          [LBanco, TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(GetSelectedDbDriver)]));
+      ApplyDbConfigIfChanged;
+    end;
+  end;
+
   if ((Sender = edtApiKey) and (LApiKey <> '') and (LApiKey <> FLastSavedApiKey)) or
      ((Sender = cbxModel) and (LModel <> '') and (LModel <> FLastSavedModel)) or
      ((Sender = edtBanco) and (LBanco <> '') and (LBanco <> FLastSavedBanco)) or
      ((Sender = edtDbUser) and (LDbUser <> '') and (LDbUser <> FLastSavedDbUser)) or
-     ((Sender = edtDbPass) and (LDbPass <> '') and (LDbPass <> FLastSavedDbPass)) or
+     ((Sender = edtDbPass) and (LDbPass <> FLastSavedDbPass)) or
      ((Sender = edtMaxRows) and (LMaxRowsStr <> '') and (LMaxRowsStr <> FLastSavedMaxRows)) or
      ((Sender = edtPortaHttp) and (LPorta <> FLastSavedPorta)) or
      ((Sender <> edtApiKey) and (Sender <> cbxModel) and
@@ -1022,6 +1318,108 @@ begin
     if not FBusy then
       lblStatus.Caption := 'Modelo selecionado e salvo: ' + LModel;
   end;
+end;
+
+procedure TFrmMainDemo.cbxTipoBancoSelect(Sender: TObject);
+var
+  LNewDriver: TTokensTokenDbDriver;
+  LOldDriverName, LNewDriverName: string;
+begin
+  if FLoadingConfig or FClosing or (csDestroying in ComponentState) or FBusy then
+    Exit;
+
+  LNewDriver := GetSelectedDbDriver;
+  if LNewDriver = FCurrentDriver then
+  begin
+    UpdateDatabaseDriverUiLabels;
+    Exit;
+  end;
+
+  LOldDriverName := TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(FCurrentDriver);
+  LNewDriverName := TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(LNewDriver);
+
+  // Salva os campos atuais no perfil do banco anterior antes de alternar
+  case FCurrentDriver of
+    dbdMySQL:
+      begin
+        FMySQLBancoProfile := Trim(edtBanco.Text);
+        FMySQLUserProfile := Trim(edtDbUser.Text);
+        FMySQLPassProfile := edtDbPass.Text;
+        FMySQLVendorLib := FVendorLib;
+      end;
+    dbdPostgreSQL:
+      begin
+        FPostgreSQLBancoProfile := Trim(edtBanco.Text);
+        FPostgreSQLUserProfile := Trim(edtDbUser.Text);
+        FPostgreSQLPassProfile := edtDbPass.Text;
+        FPostgreSQLVendorLib := FVendorLib;
+      end;
+  else
+    FFirebirdBancoProfile := Trim(edtBanco.Text);
+    FFirebirdUserProfile := Trim(edtDbUser.Text);
+    FFirebirdPassProfile := edtDbPass.Text;
+    FFirebirdVendorLib := FVendorLib;
+  end;
+
+  FLoadingConfig := True;
+  try
+    FCurrentDriver := LNewDriver;
+    UpdateDatabaseDriverUiLabels;
+    case LNewDriver of
+      dbdMySQL:
+        begin
+          if FMySQLBancoProfile = '' then
+            FMySQLBancoProfile := 'localhost:3306/meu_banco';
+          if FMySQLUserProfile = '' then
+            FMySQLUserProfile := TOKENSTOKEN_MYSQL_DEFAULT_USER;
+          edtBanco.Text := FMySQLBancoProfile;
+          edtDbUser.Text := FMySQLUserProfile;
+          edtDbPass.Text := FMySQLPassProfile;
+          FVendorLib := FMySQLVendorLib;
+        end;
+      dbdPostgreSQL:
+        begin
+          if FPostgreSQLBancoProfile = '' then
+            FPostgreSQLBancoProfile := 'localhost:5432/meu_banco';
+          if FPostgreSQLUserProfile = '' then
+            FPostgreSQLUserProfile := TOKENSTOKEN_PG_DEFAULT_USER;
+          edtBanco.Text := FPostgreSQLBancoProfile;
+          edtDbUser.Text := FPostgreSQLUserProfile;
+          edtDbPass.Text := FPostgreSQLPassProfile;
+          FVendorLib := FPostgreSQLVendorLib;
+        end;
+    else
+      if FFirebirdBancoProfile = '' then
+        FFirebirdBancoProfile := DetectDefaultFdbPath;
+      if FFirebirdUserProfile = '' then
+        FFirebirdUserProfile := TOKENSTOKEN_FB_DEFAULT_USER;
+      if FFirebirdPassProfile = '' then
+        FFirebirdPassProfile := TOKENSTOKEN_FB_DEFAULT_PASS;
+      edtBanco.Text := FFirebirdBancoProfile;
+      edtDbUser.Text := FFirebirdUserProfile;
+      edtDbPass.Text := FFirebirdPassProfile;
+      FVendorLib := FFirebirdVendorLib;
+    end;
+  finally
+    FLoadingConfig := False;
+  end;
+
+  FLastDbSignature := '';
+  FLastDbSchemaSignature := TTokensTokenFirebirdAIAgent.DbDriverToCode(LNewDriver) + '|' +
+                            Trim(edtBanco.Text).ToLower;
+
+  // Limpa 100% dos caches, estruturas inspecionadas, histórico LLM e sessões HTTP
+  PurgeAllCachesAndSessionsOnDatabaseChange(
+    Format('Motor alterado de %s para %s (%s)',
+      [LOldDriverName, LNewDriverName, Trim(edtBanco.Text)]));
+
+  ApplyDbConfigIfChanged;
+  SaveConfigToIni;
+  SyncHttpServerConfig;
+  UpdateWindowCaption;
+  lblStatus.Caption := Format(
+    'Banco alterado para %s — caches e sessões anteriores foram limpos.',
+    [LNewDriverName]);
 end;
 
 procedure TFrmMainDemo.SyncHttpServerConfig;
@@ -1383,7 +1781,14 @@ end;
 
 function TFrmMainDemo.BuildCurrentDbConfig: TTokensTokenFirebirdConfig;
 begin
-  Result := TTokensTokenFirebirdConfig.CreateDefault(Trim(edtBanco.Text));
+  case GetSelectedDbDriver of
+    dbdMySQL:
+      Result := TTokensTokenFirebirdConfig.CreateMySQLDefault(Trim(edtBanco.Text));
+    dbdPostgreSQL:
+      Result := TTokensTokenFirebirdConfig.CreatePostgreSQLDefault(Trim(edtBanco.Text));
+  else
+    Result := TTokensTokenFirebirdConfig.CreateDefault(Trim(edtBanco.Text));
+  end;
   Result.UserName := Trim(edtDbUser.Text);
   Result.Password := edtDbPass.Text;
   Result.VendorLib := FVendorLib;
@@ -1392,14 +1797,21 @@ end;
 procedure TFrmMainDemo.ApplyDbConfigIfChanged;
 var
   LConfig: TTokensTokenFirebirdConfig;
-  LSig: string;
+  LSig, LSchemaSig: string;
 begin
   LConfig := BuildCurrentDbConfig;
-  LSig := LConfig.Server + '|' + IntToStr(LConfig.Port) + '|' +
+  LSig := TTokensTokenFirebirdAIAgent.DbDriverToCode(LConfig.Driver) + '|' +
+          LConfig.Server + '|' + IntToStr(LConfig.Port) + '|' +
           LConfig.Database + '|' + LConfig.UserName + '|' + LConfig.Password + '|' +
           LConfig.VendorLib;
+  LSchemaSig := TTokensTokenFirebirdAIAgent.DbDriverToCode(LConfig.Driver) + '|' +
+                LConfig.Database.Trim.ToLower;
   if LSig <> FLastDbSignature then
   begin
+    if (FLastDbSchemaSignature <> '') and (FLastDbSchemaSignature <> LSchemaSig) then
+      PurgeAllCachesAndSessionsOnDatabaseChange(
+        Format('Troca de banco (%s -> %s)', [FLastDbSchemaSignature, LSchemaSig]));
+    FLastDbSchemaSignature := LSchemaSig;
     FFBAgent.ConfigureDatabase(LConfig);
     FLastDbSignature := LSig;
     UpdateWindowCaption;
@@ -1412,6 +1824,8 @@ begin
   edtPergunta.Enabled := not ABusy;
   edtApiKey.Enabled := not ABusy;
   cbxModel.Enabled := not ABusy;
+  if Assigned(cbxTipoBanco) then
+    cbxTipoBanco.Enabled := not ABusy;
   edtBanco.Enabled := not ABusy;
   edtDbUser.Enabled := not ABusy;
   edtDbPass.Enabled := not ABusy;
@@ -1462,11 +1876,12 @@ end;
 procedure TFrmMainDemo.btnTestarBancoClick(Sender: TObject);
 var
   LTables, LViews, LProcs: Integer;
-  LInfo: string;
+  LInfo, LDbLabel: string;
 begin
   if FBusy then
     Exit;
 
+  LDbLabel := TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(GetSelectedDbDriver);
   try
     if HasUnsavedConfigChanges then
       SaveConfigToIni;
@@ -1477,24 +1892,24 @@ begin
     UpdateWindowCaption(FFBAgent.EngineVersion);
     if Assigned(FHttpServer) and (FFBAgent.EngineVersion <> '') then
       FHttpServer.SetDetectedFirebirdVersion(FFBAgent.EngineVersion);
-    lblStatus.Caption := Format('Conectado ao %s - %d tabelas, %d views e %d procedures.',
+    lblStatus.Caption := Format('Conectado ao %s - %d tabelas, %d views e %d rotinas.',
       [LInfo, LTables, LViews, LProcs]);
-    LogDebug(adkSystem, 'Teste de conexão Firebird bem-sucedido',
-      Format('%s | Tabelas: %d | Views: %d | Procedures: %d',
+    LogDebug(adkSystem, 'Teste de conexão ' + LDbLabel + ' bem-sucedido',
+      Format('%s | Tabelas: %d | Views: %d | Rotinas: %d',
         [LInfo, LTables, LViews, LProcs]));
     ShowMessage(Format('Conexão realizada com sucesso!' + sLineBreak +
       '%s' + sLineBreak +
       'Tabelas: %d' + sLineBreak +
       'Views: %d' + sLineBreak +
-      'Procedures: %d',
+      'Procedures/Functions: %d',
       [LInfo, LTables, LViews, LProcs]));
   except
     on E: Exception do
     begin
-      lblStatus.Caption := 'Falha ao conectar no Firebird.';
-      LogDebug(adkError, 'Falha ao testar conexão com Firebird (' + E.ClassName + ')',
+      lblStatus.Caption := 'Falha ao conectar no ' + LDbLabel + '.';
+      LogDebug(adkError, 'Falha ao testar conexão com ' + LDbLabel + ' (' + E.ClassName + ')',
         E.Message);
-      ShowMessage('Erro ao conectar no banco Firebird:' + sLineBreak + E.Message);
+      ShowMessage('Erro ao conectar no banco ' + LDbLabel + ':' + sLineBreak + E.Message);
     end;
   end;
 end;
@@ -1580,7 +1995,14 @@ begin
   begin
     if Trim(edtBanco.Text) = '' then
     begin
-      ShowMessage('Informe o caminho do banco Firebird (.FDB).');
+      case GetSelectedDbDriver of
+        dbdMySQL:
+          ShowMessage('Informe o banco MySQL (ex.: localhost:3306/meu_banco).');
+        dbdPostgreSQL:
+          ShowMessage('Informe o banco PostgreSQL (ex.: localhost:5432/meu_banco).');
+      else
+        ShowMessage('Informe o caminho do banco Firebird (.FDB).');
+      end;
       if edtBanco.CanFocus then
         edtBanco.SetFocus;
       Exit;
@@ -1620,8 +2042,10 @@ begin
   AppendToMemo('Você: ' + LPergunta + sLineBreak + 'IA: ');
 
   LogDebug(adkSystem,
-    Format('Nova pergunta no Demo [Modelo=%s | Firebird=%s | Stream=%s]',
-      [LModel, BoolToStr(LUsarBanco, True), BoolToStr(LUsarStream, True)]),
+    Format('Nova pergunta no Demo [Modelo=%s | Banco=%s (%s) | Stream=%s]',
+      [LModel,
+       TTokensTokenFirebirdAIAgent.DbDriverToDisplayName(GetSelectedDbDriver),
+       BoolToStr(LUsarBanco, True), BoolToStr(LUsarStream, True)]),
     'Pergunta: ' + LPergunta);
 
   SetBusyState(True, 'Consultando ' + LModel + '...');
@@ -1683,7 +2107,7 @@ begin
         else
         begin
           LogDebug(adkSystem,
-            Format('Modo Chat Direto (sem Firebird) | SystemPrompt: %d chars',
+            Format('Modo Chat Direto (sem banco de dados) | SystemPrompt: %d chars',
               [FLLM.SystemPrompt.Length]));
           if LUsarStream then
             LResp := FLLM.Chat(LPergunta, True, LChunkProc)
