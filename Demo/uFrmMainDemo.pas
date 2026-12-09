@@ -118,6 +118,10 @@ type
     FPostgreSQLUserProfile: string;
     FPostgreSQLPassProfile: string;
     FPostgreSQLVendorLib: string;
+    FSQLServerBancoProfile: string;
+    FSQLServerUserProfile: string;
+    FSQLServerPassProfile: string;
+    FSQLServerVendorLib: string;
     FLastDbSignature: string;
     FLastDbSchemaSignature: string;
     FLastSavedTipoBanco: string;
@@ -217,6 +221,10 @@ const
   INI_KEY_PG_USER           = 'PostgreSQLUser';
   INI_KEY_PG_PASS           = 'PostgreSQLPass';
   INI_KEY_PG_VENDOR_LIB     = 'PostgreSQLVendorLib';
+  INI_KEY_MSSQL_BANCO       = 'SQLServerBanco';
+  INI_KEY_MSSQL_USER        = 'SQLServerUser';
+  INI_KEY_MSSQL_PASS        = 'SQLServerPass';
+  INI_KEY_MSSQL_VENDOR_LIB  = 'SQLServerVendorLib';
   INI_KEY_MAX_ROWS          = 'MaxQueryRows';
   INI_KEY_PORTA             = 'Porta';
   INI_KEY_DEBUG             = 'Debug';
@@ -245,6 +253,7 @@ begin
     case cbxTipoBanco.ItemIndex of
       1: Result := dbdMySQL;
       2: Result := dbdPostgreSQL;
+      3: Result := dbdSQLServer;
     else
       Result := TTokensTokenFirebirdAIAgent.ParseDbDriver(cbxTipoBanco.Text, dbdFirebird);
     end;
@@ -261,6 +270,7 @@ begin
     case ADriver of
       dbdMySQL:      cbxTipoBanco.ItemIndex := 1;
       dbdPostgreSQL: cbxTipoBanco.ItemIndex := 2;
+      dbdSQLServer:  cbxTipoBanco.ItemIndex := 3;
     else
       cbxTipoBanco.ItemIndex := 0;
     end;
@@ -275,17 +285,27 @@ begin
       begin
         edtBanco.TextHint := 'localhost:3306/nome_banco';
         edtBanco.Hint := 'Formatos aceitos: localhost:3306/meu_banco | 192.168.0.10/3306:meu_banco | meu_banco';
+        edtDbUser.TextHint := '';
         chkUsarBanco.Caption := 'Usar MySQL';
       end;
     dbdPostgreSQL:
       begin
         edtBanco.TextHint := 'localhost:5432/nome_banco';
         edtBanco.Hint := 'Formatos aceitos: localhost:5432/meu_banco | 192.168.0.10/5432:meu_banco | meu_banco';
+        edtDbUser.TextHint := '';
         chkUsarBanco.Caption := 'Usar PostgreSQL';
+      end;
+    dbdSQLServer:
+      begin
+        edtBanco.TextHint := '(localdb)\MSSQLLocalDB/BANCO_TESTE_ACBR';
+        edtBanco.Hint := 'Formatos: (localdb)\MSSQLLocalDB/meu_banco | localhost\SQLEXPRESS/meu_banco | 192.168.0.10:1433/meu_banco (User vazio = Windows Auth)';
+        edtDbUser.TextHint := '(Windows)';
+        chkUsarBanco.Caption := 'Usar SQL Server';
       end;
   else
     edtBanco.TextHint := 'localhost:C:\Caminho\TokensToken.FDB';
     edtBanco.Hint := 'Formatos aceitos: localhost:C:\Pasta\Banco.FDB | 192.168.0.10/3050:D:\Banco.FDB';
+    edtDbUser.TextHint := '';
     chkUsarBanco.Caption := 'Usar Firebird';
   end;
   edtBanco.ShowHint := True;
@@ -462,6 +482,11 @@ begin
       FPostgreSQLPassProfile := LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_PG_PASS, '');
       FPostgreSQLVendorLib := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_PG_VENDOR_LIB, ''));
 
+      FSQLServerBancoProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MSSQL_BANCO, ''));
+      FSQLServerUserProfile := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MSSQL_USER, ''));
+      FSQLServerPassProfile := LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MSSQL_PASS, '');
+      FSQLServerVendorLib := Trim(LIni.ReadString(INI_SECTION_CONFIG, INI_KEY_MSSQL_VENDOR_LIB, ''));
+
       case LDriver of
         dbdMySQL:
           begin
@@ -478,6 +503,14 @@ begin
             if FPostgreSQLPassProfile = '' then FPostgreSQLPassProfile := LDbPass;
             if FPostgreSQLVendorLib = '' then FPostgreSQLVendorLib := FVendorLib;
             FVendorLib := FPostgreSQLVendorLib;
+          end;
+        dbdSQLServer:
+          begin
+            if FSQLServerBancoProfile = '' then FSQLServerBancoProfile := LBanco;
+            if (FSQLServerUserProfile = '') and (LDbUser <> '') then FSQLServerUserProfile := LDbUser;
+            if FSQLServerPassProfile = '' then FSQLServerPassProfile := LDbPass;
+            if FSQLServerVendorLib = '' then FSQLServerVendorLib := FVendorLib;
+            FVendorLib := FSQLServerVendorLib;
           end;
       else
         if FFirebirdBancoProfile = '' then FFirebirdBancoProfile := LBanco;
@@ -580,6 +613,22 @@ begin
           FPostgreSQLUserProfile := LDbUser;
           FPostgreSQLPassProfile := LDbPass;
         end;
+      dbdSQLServer:
+        begin
+          if LBanco = '' then
+          begin
+            if FSQLServerBancoProfile <> '' then
+              LBanco := FSQLServerBancoProfile
+            else
+              LBanco := '(localdb)\MSSQLLocalDB/BANCO_TESTE_ACBR';
+            LPrecisaSalvar := True;
+          end;
+          if (LDbUser = '') and (FSQLServerUserProfile <> '') then
+            LDbUser := FSQLServerUserProfile;
+          FSQLServerBancoProfile := LBanco;
+          FSQLServerUserProfile := LDbUser;
+          FSQLServerPassProfile := LDbPass;
+        end;
     else
       if LBanco = '' then
       begin
@@ -624,6 +673,9 @@ begin
       FPostgreSQLBancoProfile := 'localhost:5432/meu_banco';
     if FPostgreSQLUserProfile = '' then
       FPostgreSQLUserProfile := TOKENSTOKEN_PG_DEFAULT_USER;
+
+    if FSQLServerBancoProfile = '' then
+      FSQLServerBancoProfile := '(localdb)\MSSQLLocalDB/BANCO_TESTE_ACBR';
 
     LPorta := StrToIntDef(LPortaStr, 0);
     if (LPorta <= 0) or (LPorta > 65535) then
@@ -706,6 +758,12 @@ begin
         if LDbUser <> '' then FPostgreSQLUserProfile := LDbUser;
         FPostgreSQLPassProfile := LDbPass;
       end;
+    dbdSQLServer:
+      begin
+        if LBanco <> '' then FSQLServerBancoProfile := LBanco;
+        FSQLServerUserProfile := LDbUser;
+        FSQLServerPassProfile := LDbPass;
+      end;
   else
     if LBanco <> '' then FFirebirdBancoProfile := LBanco;
     if LDbUser <> '' then FFirebirdUserProfile := LDbUser;
@@ -736,7 +794,7 @@ begin
         FLastSavedBanco := LBanco;
       end;
 
-      if LDbUser <> '' then
+      if (LDbUser <> '') or (LDriver = dbdSQLServer) then
       begin
         LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_DB_USER, LDbUser);
         FLastSavedDbUser := LDbUser;
@@ -769,6 +827,13 @@ begin
       LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_PG_PASS, FPostgreSQLPassProfile);
       if FPostgreSQLVendorLib <> '' then
         LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_PG_VENDOR_LIB, FPostgreSQLVendorLib);
+
+      if FSQLServerBancoProfile <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MSSQL_BANCO, FSQLServerBancoProfile);
+      LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MSSQL_USER, FSQLServerUserProfile);
+      LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MSSQL_PASS, FSQLServerPassProfile);
+      if FSQLServerVendorLib <> '' then
+        LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_MSSQL_VENDOR_LIB, FSQLServerVendorLib);
 
       if FVendorLib <> '' then
         LIni.WriteString(INI_SECTION_CONFIG, INI_KEY_VENDOR_LIB, FVendorLib);
@@ -1069,7 +1134,7 @@ begin
   if ((Sender = edtApiKey) and (LApiKey <> '') and (LApiKey <> FLastSavedApiKey)) or
      ((Sender = cbxModel) and (LModel <> '') and (LModel <> FLastSavedModel)) or
      ((Sender = edtBanco) and (LBanco <> '') and (LBanco <> FLastSavedBanco)) or
-     ((Sender = edtDbUser) and (LDbUser <> '') and (LDbUser <> FLastSavedDbUser)) or
+     ((Sender = edtDbUser) and ((LDbUser <> '') or (GetSelectedDbDriver = dbdSQLServer)) and (LDbUser <> FLastSavedDbUser)) or
      ((Sender = edtDbPass) and (LDbPass <> FLastSavedDbPass)) or
      ((Sender = edtMaxRows) and (LMaxRowsStr <> '') and (LMaxRowsStr <> FLastSavedMaxRows)) or
      ((Sender = edtPortaHttp) and (LPorta <> FLastSavedPorta)) or
@@ -1354,6 +1419,13 @@ begin
         FPostgreSQLPassProfile := edtDbPass.Text;
         FPostgreSQLVendorLib := FVendorLib;
       end;
+    dbdSQLServer:
+      begin
+        FSQLServerBancoProfile := Trim(edtBanco.Text);
+        FSQLServerUserProfile := Trim(edtDbUser.Text);
+        FSQLServerPassProfile := edtDbPass.Text;
+        FSQLServerVendorLib := FVendorLib;
+      end;
   else
     FFirebirdBancoProfile := Trim(edtBanco.Text);
     FFirebirdUserProfile := Trim(edtDbUser.Text);
@@ -1387,6 +1459,15 @@ begin
           edtDbUser.Text := FPostgreSQLUserProfile;
           edtDbPass.Text := FPostgreSQLPassProfile;
           FVendorLib := FPostgreSQLVendorLib;
+        end;
+      dbdSQLServer:
+        begin
+          if FSQLServerBancoProfile = '' then
+            FSQLServerBancoProfile := '(localdb)\MSSQLLocalDB/BANCO_TESTE_ACBR';
+          edtBanco.Text := FSQLServerBancoProfile;
+          edtDbUser.Text := FSQLServerUserProfile;
+          edtDbPass.Text := FSQLServerPassProfile;
+          FVendorLib := FSQLServerVendorLib;
         end;
     else
       if FFirebirdBancoProfile = '' then
@@ -1786,6 +1867,8 @@ begin
       Result := TTokensTokenFirebirdConfig.CreateMySQLDefault(Trim(edtBanco.Text));
     dbdPostgreSQL:
       Result := TTokensTokenFirebirdConfig.CreatePostgreSQLDefault(Trim(edtBanco.Text));
+    dbdSQLServer:
+      Result := TTokensTokenFirebirdConfig.CreateSQLServerDefault(Trim(edtBanco.Text));
   else
     Result := TTokensTokenFirebirdConfig.CreateDefault(Trim(edtBanco.Text));
   end;
@@ -2000,6 +2083,8 @@ begin
           ShowMessage('Informe o banco MySQL (ex.: localhost:3306/meu_banco).');
         dbdPostgreSQL:
           ShowMessage('Informe o banco PostgreSQL (ex.: localhost:5432/meu_banco).');
+        dbdSQLServer:
+          ShowMessage('Informe o banco SQL Server (ex.: (localdb)\MSSQLLocalDB/BANCO_TESTE_ACBR ou localhost\SQLEXPRESS/meu_banco).');
       else
         ShowMessage('Informe o caminho do banco Firebird (.FDB).');
       end;

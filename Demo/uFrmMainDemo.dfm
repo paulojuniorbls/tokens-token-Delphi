@@ -157,7 +157,8 @@ object FrmMainDemo: TFrmMainDemo
       Items.Strings = (
         'Firebird'
         'MySQL'
-        'PostgreSQL')
+        'PostgreSQL'
+        'SQL Server')
     end
     object edtBanco: TEdit
       Left = 206

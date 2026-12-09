@@ -2501,6 +2501,12 @@ begin
         LRespJson.AddPair('postgresql_versao', ResolveDetectedFirebirdVersion(LCfg))
       else
         LRespJson.AddPair('postgresql_versao', '');
+      LRespJson.AddPair('sqlserver_ativo',
+        TJSONBool.Create(LCfg.UseFirebird and (LCfg.FirebirdConfig.Driver = dbdSQLServer)));
+      if LCfg.FirebirdConfig.Driver = dbdSQLServer then
+        LRespJson.AddPair('sqlserver_versao', ResolveDetectedFirebirdVersion(LCfg))
+      else
+        LRespJson.AddPair('sqlserver_versao', '');
       LRespJson.AddPair('artigos_suportados', TJSONBool.Create(True));
       LRespJson.AddPair('sync_suportado', TJSONBool.Create(True));
       LRespJson.AddPair('compactacao_inteligente', TJSONBool.Create(True));
