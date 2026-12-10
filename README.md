@@ -1,6 +1,6 @@
-# TokensToken Integra IA — Demo Delphi (LLM + Firebird + API HTTP)
+# TokensToken Integra IA — Demo Delphi (LLM + Firebird, SqlServer, MariaDb, Postgre + API HTTP)
 
-Aplicação **Demo em Delphi VCL** (`TokensTokenIntegraIADemo`) para integração direta de Inteligência Artificial (LLMs com *Tool Calling* e *Streaming SSE*) a bancos de dados **Firebird (2.5, 3.0, 4.0 e 5.0+)** via **FireDAC**.
+Aplicação **Demo em Delphi VCL** (`TokensTokenIntegraIADemo`) para integração direta de Inteligência Artificial (LLMs com *Tool Calling* e *Streaming SSE*) a bancos de dados **Firebird (2.5, 3.0, 4.0 e 5.0+)** via **FireDAC**. Este documento também especifica a extensão para **PostgreSQL**, **Microsoft SQL Server** e **MySQL**. O fluxo Firebird é o descrito na demo original. Os outros três drivers dependem de integração e validação no executável Delphi.
 
 O Demo combina em um único executável:
 1. **Console Desktop VCL** com chat em tempo real, inspetor de raciocínio/ferramentas (Modo Debug) e gerenciamento de conexão Firebird;
@@ -14,6 +14,7 @@ O Demo combina em um único executável:
 - [Principais Recursos](#principais-recursos)
 - [Arquitetura do Demo](#arquitetura-do-demo)
 - [Perfil Padrão e Regras de Negócio (`regras_empresa.json`)](#perfil-padrão-e-regras-de-negócio-regras_empresajson)
+- [Conexão e consultas por banco](#conexão-e-consultas-por-banco)
 - [Integração Inteligente e Segura com Firebird](#integração-inteligente-e-segura-com-firebird)
 - [Interface Desktop VCL (`TFrmMainDemo`)](#interface-desktop-vcl-tfrmmaindemo)
 - [Cliente Web Localhost (`TEdgeBrowser`)](#cliente-web-localhost-tedgebrowser)
@@ -112,6 +113,25 @@ Você pode enriquecer o `regras_empresa.json` com artigos específicos do seu ER
 
 ---
 
+## Conexão e consultas por banco
+
+Na extensão proposta, o usuário escolhe um banco por conexão. O chat VCL e a API usam o mesmo driver, catálogo de metadados e dialeto SQL. O botão **Testar Banco** deve informar o motor, a versão e os objetos visíveis ao usuário conectado. O cliente web e a rota `/api/status` devem identificar esse mesmo motor e versão.
+
+| Banco | DriverID FireDAC | Cliente Windows | Catálogo para inspeção | Paginação com ordenação estável |
+| --- | --- | --- | --- | --- |
+| Firebird | `FB` | `fbclient.dll` | Tabelas de sistema `RDB$` | `FIRST n SKIP m` |
+| PostgreSQL | `PG` | `libpq.dll` | `information_schema` e `pg_catalog` | `LIMIT n OFFSET m` |
+| Microsoft SQL Server | `MSSQL` | Microsoft ODBC Driver for SQL Server | `sys.tables`, `sys.views`, `sys.columns` e demais visões de catálogo | `ORDER BY … OFFSET m ROWS FETCH NEXT n ROWS ONLY` (2012+) |
+| MySQL | `MySQL` | `libmysql.dll` | `INFORMATION_SCHEMA` | `LIMIT n OFFSET m` |
+
+Na compilação Delphi, inclua a unit física de cada driver utilizado (`FireDAC.Phys.FB`, `FireDAC.Phys.PG`, `FireDAC.Phys.MSSQL` ou `FireDAC.Phys.MySQL`). Instale o cliente e suas dependências na arquitetura do executável (Win32 ou Win64). Confira a compatibilidade com a versão do RAD Studio utilizada. [Referência de drivers FireDAC](https://docwiki.embarcadero.com/RADStudio/Athens/en/Databases_%28FireDAC%29)
+
+Antes de gerar SQL, o agente deve consultar o catálogo do motor ativo e identificar banco, esquema, tabela e colunas. Na paginação, aplique `MaxQueryRows` e use uma ordenação com desempate por chave única. Ao trocar de conexão, descarte os metadados em cache da conexão anterior.
+
+Use uma conta dedicada com permissão de leitura apenas nos objetos autorizados. Abra uma conexão por requisição e ative transações somente leitura onde houver suporte. No SQL Server, a proteção contra escrita depende das permissões efetivas do usuário. A execução de rotinas exige validação específica por motor, pois elas podem alterar dados.
+
+---
+
 ## Integração Inteligente e Segura com Firebird
 
 A unit `uTokensTokenIntegraIA.Firebird.pas` implementa o `TTokensTokenFirebirdAIAgent`, projetado especificamente para bancos de ERP reais:
@@ -192,13 +212,29 @@ O Demo grava suas configurações automaticamente em um arquivo `.ini` com o **m
 ApiKey=tt-sua-chave-aqui
 Modelo=claude-opus-5.5
 Banco=localhost:C:\Dados\Empresa.FDB
-DbUser=SYSDBA
-DbPass=masterkey
+DbUser=consulta_erp
+DbPass=<senha>
 VendorLib=
 MaxQueryRows=100
 Porta=8090
 Debug=1
 ```
+
+### Configuração proposta para os novos drivers
+
+O leitor do INI deve assumir `FB` quando `DriverID` estiver ausente, preservando o campo `Banco` dos arquivos Firebird existentes. Para os novos drivers, `Banco` representa o nome lógico da base. O exemplo abaixo reúne as chaves de conexão a usar na seção `[Configuracao]`.
+
+```ini
+[Configuracao]
+DriverID=PG
+Servidor=localhost
+PortaBanco=5432
+Banco=empresa
+DbUser=consulta_erp
+DbPass=<senha>
+```
+
+Para SQL Server, use `DriverID=MSSQL` e a porta TCP da instância (geralmente `1433` na instância padrão). Para MySQL, use `DriverID=MySQL` e a porta do servidor (padrão `3306`). `PortaBanco` designa a conexão SQL. A chave existente `Porta` continua designando a API HTTP.
 
 ---
 
