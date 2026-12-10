@@ -1,6 +1,6 @@
-# TokensToken Integra IA — Demo Delphi (LLM + Firebird, SqlServer, MariaDb, Postgre + API HTTP)
+# TokensToken Integra IA — Demo Delphi (LLM + Firebird, SqlServer, MariaDb, Postgres + API HTTP)
 
-Aplicação **Demo em Delphi VCL** (`TokensTokenIntegraIADemo`) para integração direta de Inteligência Artificial (LLMs com *Tool Calling* e *Streaming SSE*) a bancos de dados **Firebird (2.5, 3.0, 4.0 e 5.0+) / MariaDB / Postgre / SqlServer** via **FireDAC**. Este documento também especifica a extensão para **PostgreSQL**, **Microsoft SQL Server** e **MySQL**.
+Aplicação **Demo em Delphi VCL** (`TokensTokenIntegraIADemo`) para integração direta de Inteligência Artificial (LLMs com *Tool Calling* e *Streaming SSE*) a bancos de dados **Firebird (2.5, 3.0, 4.0 e 5.0+) / MariaDB / Postgres / SqlServer** via **FireDAC**. Este documento também especifica a extensão para **PostgreSQL**, **Microsoft SQL Server** e **MySQL**.
 
 O Demo combina em um único executável:
 1. **Console Desktop VCL** com chat em tempo real, inspetor de raciocínio/ferramentas (Modo Debug) e gerenciamento de conexão Firebird;
