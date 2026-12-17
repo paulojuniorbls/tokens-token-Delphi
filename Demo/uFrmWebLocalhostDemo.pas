@@ -46,6 +46,7 @@ type
     FWebViewReady: Boolean;
     FAllowDestroyClose: Boolean;
     procedure ConfigureWebView2Environment;
+    procedure ConfigureVirtualHostAssets;
     procedure EnsureWebViewInitialized;
     procedure LoadLocalhostHtml;
     procedure UpdateHeaderCaption;
@@ -123,6 +124,25 @@ begin
     'LocalNetworkAccess';
 end;
 
+procedure TFrmWebLocalhostDemo.ConfigureVirtualHostAssets;
+var
+  LWebView3: ICoreWebView2_3;
+  LAnimacaoDir: string;
+begin
+  if (not Assigned(EdgeBrowser)) or (not EdgeBrowser.WebViewCreated) then
+    Exit;
+
+  LAnimacaoDir := TPath.Combine(ExtractFilePath(ParamStr(0)), 'animacao');
+  if not TDirectory.Exists(LAnimacaoDir) then
+    Exit;
+
+  if Supports(EdgeBrowser.DefaultInterface, ICoreWebView2_3, LWebView3) then
+    LWebView3.SetVirtualHostNameToFolderMapping(
+      PWideChar(LOCALHOST_ANIMACAO_HOST),
+      PWideChar(LAnimacaoDir),
+      COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+end;
+
 procedure TFrmWebLocalhostDemo.EnsureWebViewInitialized;
 begin
   if FWebViewReady or FWebViewInitializing then
@@ -177,6 +197,7 @@ begin
     Exit;
   end;
 
+  ConfigureVirtualHostAssets;
   EdgeBrowser.NavigateToString(BuildLocalhostWebClientHtml(FServerPort));
 end;
 

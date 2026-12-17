@@ -6,6 +6,9 @@ uses
   System.SysUtils,
   System.Classes;
 
+const
+  LOCALHOST_ANIMACAO_HOST = 'animacao.tokens.example';
+
 function BuildLocalhostWebClientHtml(APort: Word): string;
 
 implementation
@@ -68,9 +71,8 @@ begin
     SB.AppendLine('.offline-banner.visible { display: block; }');
     SB.AppendLine('.chat-scroll { flex: 1; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column; gap: 14px; scroll-behavior: smooth; }');
     SB.AppendLine('.welcome { margin: auto; max-width: 480px; text-align: center; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; padding: 24px 20px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04); }');
-    SB.AppendLine('.welcome h2 { font-size: 16px; font-weight: 600; margin-bottom: 6px; color: var(--text-main); }');
-    SB.AppendLine('.welcome p { font-size: 13px; color: var(--text-muted); margin-bottom: 16px; }');
-    SB.AppendLine('.welcome code { background: var(--bg-subtle); border: 1px solid var(--border); padding: 1px 5px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; color: var(--primary); }');
+    SB.AppendLine('.welcome-gif { display: block; width: 140px; height: 140px; object-fit: cover; margin: 0 auto 14px; border-radius: 14px; border: 1px solid var(--border); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }');
+    SB.AppendLine('.welcome h2 { font-size: 16px; font-weight: 600; margin-bottom: 14px; color: var(--text-main); }');
     SB.AppendLine('.chips { display: flex; flex-wrap: wrap; gap: 7px; justify-content: center; }');
     SB.AppendLine('.chip { background: var(--bg-subtle); border: 1px solid var(--border); color: var(--text-main); padding: 6px 11px; border-radius: 999px; font-size: 12px; cursor: pointer; transition: all 0.15s ease; }');
     SB.AppendLine('.chip:hover { background: #eff6ff; border-color: #93c5fd; color: var(--primary); }');
@@ -212,8 +214,8 @@ begin
     SB.AppendLine('  </div>');
     SB.AppendLine('  <main id="chatScroll" class="chat-scroll">');
     SB.AppendLine('    <div id="welcomeCard" class="welcome">');
-    SB.AppendLine('      <h2>Cliente Web Localhost (TEdgeBrowser)</h2>');
-    SB.AppendLine('      <p>Conectado ao servidor HTTP local em <code id="welcomeUrlCode">http://127.0.0.1:' + IntToStr(APort) + '</code> com suporte a <strong>Chart.js</strong> e regras do <code>regras_empresa.json</code>.</p>');
+    SB.AppendLine('      <img class="welcome-gif" src="https://' + LOCALHOST_ANIMACAO_HOST + '/robo-confuso.gif" alt="Cliente Web Localhost (TEdgeBrowser)" onerror="this.style.display=''none'';this.nextElementSibling.style.display=''block'';">');
+    SB.AppendLine('      <h2 style="display:none">Cliente Web Localhost (TEdgeBrowser)</h2>');
     SB.AppendLine('      <div class="chips">');
     SB.AppendLine('        <button type="button" class="chip" data-prompt="Quais tabelas principais existem no banco de dados?">Tabelas do banco</button>');
     SB.AppendLine('        <button type="button" class="chip" data-prompt="Gere um gráfico com o resumo das vendas ou movimentações principais.">Gerar gráfico</button>');
@@ -287,7 +289,6 @@ begin
     SB.AppendLine('  const offlineBanner = document.getElementById("offlineBanner");');
     SB.AppendLine('  const offlineHostLabel = document.getElementById("offlineHostLabel");');
     SB.AppendLine('  const welcomeCard = document.getElementById("welcomeCard");');
-    SB.AppendLine('  const welcomeUrlCode = document.getElementById("welcomeUrlCode");');
     SB.AppendLine('  const chatScroll = document.getElementById("chatScroll");');
     SB.AppendLine('  const txtPrompt = document.getElementById("txtPrompt");');
     SB.AppendLine('  const btnSend = document.getElementById("btnSend");');
@@ -1153,7 +1154,6 @@ begin
     SB.AppendLine('    const p = Number(newPort);');
     SB.AppendLine('    if (p > 0 && p <= 65535) {');
     SB.AppendLine('      serverPort = p;');
-    SB.AppendLine('      if (welcomeUrlCode) welcomeUrlCode.textContent = getBaseUrl();');
     SB.AppendLine('      checkStatus();');
     SB.AppendLine('    }');
     SB.AppendLine('  };');
